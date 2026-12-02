@@ -13,7 +13,8 @@ import type {
 } from "./types";
 
 /**
- * Derives a clean, collision-free `JobConfig` from a discovered GitHub workflow candidate.
+ * Converts a discovered GitHub workflow candidate into a normalized `JobConfig`,
+ * automatically avoiding short-ID collisions when multiple workflows come from the same repo.
  */
 export function buildJobFromCandidate(
   cand: DiscoveredWorkflowCandidate,
@@ -37,12 +38,12 @@ export function buildJobFromCandidate(
       .replace(/[^a-z0-9-]+/g, "-")
       .replace(/^-+|-+$/g, "")
       .slice(0, 10);
-    const candidateId = wfSlug ? `${baseSlug}-${wfSlug}`.slice(0, 26) : `${baseSlug}-2`;
-    id = candidateId;
-    let suffix = 2;
-    while (usedIds.has(id)) {
-      id = `${baseSlug}-${suffix++}`;
-    }
+    id = wfSlug ? `${baseSlug}-${wfSlug}`.slice(0, 26) : `${baseSlug}-2`;
+  }
+  let suffix = 2;
+  while (usedIds.has(id)) {
+    id = `${baseSlug}-${suffix}`;
+    suffix += 1;
   }
   usedIds.add(id);
 
@@ -64,45 +65,65 @@ export function buildJobFromCandidate(
 }
 
 /**
- * Adds or updates a job definition dynamically inside `STATE_KV` (`config:jobs`)
- * without requiring a code edit or Wrangler redeployment.
+ * Adds or updates a single job definition dynamically inside `STATE_KV` (`config:jobs`).
  */
 export async function upsertManagedJob(env: AppEnv, incoming: JobConfig): Promise<HubConfig> {
-  const res = await upsertManagedJobsBatch(env, [incoming]);
-  return res.config;
+  return upsertManagedJobsBatch(env, [incoming]);
 }
 
 /**
- * Atomically upserts multiple job definitions in a single KV write.
+ * Atomically adds or updates multiple job definitions in a single KV write,
+ * deduplicating by `id` or `repo#workflow`.
  */
 export async function upsertManagedJobsBatch(
   env: AppEnv,
   incomingList: JobConfig[],
-): Promise<{ count: number; config: HubConfig }> {
+): Promise<HubConfig> {
   const current = await loadHubConfig(env);
   const fallbackTz = env.DEFAULT_TIMEZONE || "Asia/Shanghai";
-  const updatedJobs = [...current.jobs];
 
-  for (const incoming of incomingList) {
-    const trimmedId = incoming.id.trim();
-    const idx = updatedJobs.findIndex((j) => j.id === trimmedId);
-    if (idx >= 0) {
-      updatedJobs[idx] = incoming;
+  // When seeding a brand-new instance whose `config:jobs` KV is still empty (using placeholder `your-username/*` defaults),
+  // replace the sample placeholder jobs cleanly on the user's first real import!
+  const existingOverride = await env.STATE_KV.get(DYNAMIC_JOBS_KV_KEY);
+  const baseJobs = existingOverride
+    ? [...current.jobs]
+    : current.jobs.filter((j) => !j.repo.startsWith("your-username/"));
+
+  const usedIds = new Set(baseJobs.map((j) => j.id));
+
+  for (const rawJob of incomingList) {
+    const trimmedId = rawJob.id.trim();
+    const byRepoWfIdx = baseJobs.findIndex(
+      (j) => j.repo === rawJob.repo.trim() && j.workflow === rawJob.workflow.trim(),
+    );
+    const byIdIdx = baseJobs.findIndex((j) => j.id === trimmedId);
+
+    if (byRepoWfIdx >= 0) {
+      baseJobs[byRepoWfIdx] = { ...rawJob, id: baseJobs[byRepoWfIdx]!.id };
+    } else if (byIdIdx >= 0) {
+      baseJobs[byIdIdx] = rawJob;
     } else {
-      updatedJobs.push(incoming);
+      let safeId = trimmedId || "job";
+      let n = 2;
+      while (usedIds.has(safeId)) {
+        safeId = `${trimmedId}-${n}`;
+        n += 1;
+      }
+      usedIds.add(safeId);
+      baseJobs.push({ ...rawJob, id: safeId });
     }
   }
 
   const validated = normalizeAndValidateConfig(
     {
       ...current,
-      jobs: updatedJobs,
+      jobs: baseJobs,
     },
     fallbackTz,
   );
 
   await env.STATE_KV.put(DYNAMIC_JOBS_KV_KEY, JSON.stringify(validated, null, 2));
-  return { count: incomingList.length, config: validated };
+  return validated;
 }
 
 export async function removeManagedJob(

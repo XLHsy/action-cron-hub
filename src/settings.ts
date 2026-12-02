@@ -133,9 +133,7 @@ export function computeBootstrapStatus(
   const hasOwner = Boolean(rawEnv.TG_CHAT_ID || dyn.ownerChatId);
   const hasPat = Boolean(rawEnv.GITHUB_PAT || dyn.encryptedGithubPat);
   const initialized = Boolean(
-    dyn.initialized ||
-      rawEnv.GITHUB_PAT ||
-      (rawEnv.TG_BOT_TOKEN && rawEnv.TG_CHAT_ID),
+    dyn.initialized || rawEnv.GITHUB_PAT || (rawEnv.TG_BOT_TOKEN && rawEnv.TG_CHAT_ID),
   );
   return {
     initialized,
@@ -144,7 +142,7 @@ export function computeBootstrapStatus(
     hasPat,
     githubLogin: dyn.githubLogin,
     botUsername: dyn.botUsername,
-    needsBootstrap: !initialized && !hasOwner && !hasPat,
+    needsBootstrap: !initialized && !hasOwner,
     awaitingOwnerClaim:
       hasBot &&
       !hasOwner &&
@@ -185,22 +183,12 @@ export async function resolveEffectiveEnv(env: AppEnv): Promise<AppEnv> {
   };
 }
 
-export interface BootstrapResult {
-  ok: boolean;
-  error?: string;
-  githubLogin?: string;
-  botUsername?: string;
-  claimUrl?: string;
-  triggerSecret?: string;
-  pureWebReady?: boolean;
-}
-
 async function verifyAndRegisterTelegramBot(params: {
-  token: string;
+  botToken: string;
   workerOrigin: string;
   webhookSecret: string;
-}): Promise<{ ok: boolean; error?: string; botUsername?: string }> {
-  const token = params.token.trim();
+}): Promise<{ ok: true; botUsername: string } | { ok: false; error: string }> {
+  const token = params.botToken.trim();
   if (!/^\d{6,}:[A-Za-z0-9_-]{20,}$/.test(token)) {
     return {
       ok: false,
@@ -252,11 +240,19 @@ async function verifyAndRegisterTelegramBot(params: {
   return { ok: true, botUsername };
 }
 
+export interface BootstrapResult {
+  ok: boolean;
+  error?: string;
+  githubLogin?: string;
+  botUsername?: string;
+  claimUrl?: string;
+  triggerSecret?: string;
+}
+
 /**
- * Zero-CLI first-run bootstrap: supports 3 frictionless combinations on ONE page:
- * 1) PAT only (pure Web mode — zero Telegram required, unlocks batch repo scanner immediately!)
- * 2) PAT + Bot Token (unlocks Web batch scanner immediately AND gives 1-tap TG claim link)
- * 3) Bot Token only (classic Telegram-first onboarding via `/setup`)
+ * All-in-one Zero-CLI first-run bootstrap:
+ * Supports PAT-only (Web-first, Telegram optional), Bot-only (Telegram-first),
+ * or PAT + Bot together in a single step!
  */
 export async function bootstrapHubInstance(params: {
   rawEnv: AppEnv;
@@ -273,27 +269,27 @@ export async function bootstrapHubInstance(params: {
   if (status.initialized) {
     return {
       ok: false,
-      error: "实例已完成初始化，无法重复执行初始化。",
+      error: "实例已完成初始化并锁定，无法重复执行初始化。",
     };
   }
 
-  const trimmedPat = params.githubPat?.trim() || "";
-  const trimmedBot = params.botToken?.trim() || "";
+  const patInput = params.githubPat?.trim() || "";
+  const botInput = params.botToken?.trim() || "";
 
-  if (!trimmedPat && !trimmedBot) {
+  if (!patInput && !botInput) {
     return {
       ok: false,
-      error: "请至少填写 GitHub PAT 或 Telegram Bot Token 其中一项",
+      error: "请至少填写 GitHub PAT（推荐）或 Telegram Bot Token 其中一项。",
     };
   }
 
   let githubLogin: string | undefined;
-  if (trimmedPat) {
-    const patCheck = await verifyGitHubPat(trimmedPat);
+  if (patInput) {
+    const patCheck = await verifyGitHubPat(patInput);
     if (!patCheck.ok) {
       return {
         ok: false,
-        error: `GitHub PAT 校验失败（${patCheck.error || "请确认已勾选 Actions: Read and write"}）`,
+        error: `GitHub PAT 验证失败：${patCheck.error || "无效 Token（需勾选 Actions: Read and write）"}`,
       };
     }
     githubLogin = patCheck.login;
@@ -308,16 +304,17 @@ export async function bootstrapHubInstance(params: {
 
   let botUsername: string | undefined;
   let claimCode: string | undefined;
-  if (trimmedBot) {
-    const tgCheck = await verifyAndRegisterTelegramBot({
-      token: trimmedBot,
+
+  if (botInput) {
+    const botCheck = await verifyAndRegisterTelegramBot({
+      botToken: botInput,
       workerOrigin: params.workerOrigin,
       webhookSecret,
     });
-    if (!tgCheck.ok) {
-      return { ok: false, error: tgCheck.error };
+    if (!botCheck.ok) {
+      return { ok: false, error: botCheck.error };
     }
-    botUsername = tgCheck.botUsername;
+    botUsername = botCheck.botUsername;
     claimCode = `claim_${generateRandomHex(12)}`;
   }
 
@@ -327,17 +324,18 @@ export async function bootstrapHubInstance(params: {
     TG_WEBHOOK_SECRET: webhookSecret,
   };
 
-  const encryptedGithubPat = trimmedPat
-    ? await encryptSecretValue(tempEnv, trimmedPat)
+  const encryptedGithubPat = patInput
+    ? await encryptSecretValue(tempEnv, patInput)
     : dyn.encryptedGithubPat;
-  const encryptedBotToken = trimmedBot
-    ? await encryptSecretValue(tempEnv, trimmedBot)
+  const encryptedBotToken = botInput
+    ? await encryptSecretValue(tempEnv, botInput)
     : dyn.encryptedBotToken;
 
   const nextDyn: DynamicHubSettings = {
     ...dyn,
-    // Lock unauthenticated bootstrap immediately if PAT was bound; otherwise lock upon TG /start claim
-    initialized: Boolean(trimmedPat),
+    // Lock bootstrap immediately once GitHub PAT is configured on Web;
+    // for Bot-only setup, lock upon Telegram `/start claim_...` so typos can be fixed before claiming.
+    initialized: Boolean(patInput),
     githubLogin: githubLogin || dyn.githubLogin,
     botUsername: botUsername || dyn.botUsername,
     bootstrapTriggerSecret: params.rawEnv.TRIGGER_SECRET ? undefined : triggerSecret,
@@ -355,59 +353,73 @@ export async function bootstrapHubInstance(params: {
     botUsername,
     claimUrl: botUsername && claimCode ? `https://t.me/${botUsername}?start=${claimCode}` : undefined,
     triggerSecret,
-    pureWebReady: Boolean(trimmedPat),
   };
 }
 
 /**
- * Allows an already-authenticated Web Dashboard user to bind or replace their Telegram Bot anytime.
+ * Allows an already-authenticated Web Console owner who initially skipped Telegram
+ * to bind or replace their Telegram Bot later in 1 click!
  */
-export async function bindTelegramBotAuthenticated(params: {
+export async function bindOrRotateTelegramBot(params: {
   rawEnv: AppEnv;
   effectiveEnv: AppEnv;
   workerOrigin: string;
   botToken: string;
   nowMs?: number;
-}): Promise<BootstrapResult> {
+}): Promise<{ ok: boolean; error?: string; botUsername?: string; claimUrl?: string }> {
   const nowMs = params.nowMs ?? Date.now();
   const dyn = await loadDynamicSettings(params.rawEnv);
   const webhookSecret =
-    params.effectiveEnv.TG_WEBHOOK_SECRET || generateRandomHex(20);
+    params.rawEnv.TG_WEBHOOK_SECRET ||
+    dyn.bootstrapWebhookSecret ||
+    generateRandomHex(20);
 
-  const tgCheck = await verifyAndRegisterTelegramBot({
-    token: params.botToken,
+  const check = await verifyAndRegisterTelegramBot({
+    botToken: params.botToken,
     workerOrigin: params.workerOrigin,
     webhookSecret,
   });
-  if (!tgCheck.ok || !tgCheck.botUsername) {
-    return { ok: false, error: tgCheck.error };
-  }
+  if (!check.ok) return { ok: false, error: check.error };
 
-  const encEnv: AppEnv = {
+  const seedEnv: AppEnv = {
     ...params.effectiveEnv,
     TG_WEBHOOK_SECRET: webhookSecret,
   };
-  const encryptedBotToken = await encryptSecretValue(encEnv, params.botToken.trim());
+  const encryptedBotToken = await encryptSecretValue(seedEnv, params.botToken.trim());
   const claimCode = `claim_${generateRandomHex(12)}`;
 
-  const nextDyn: DynamicHubSettings = {
-    ...dyn,
-    initialized: true,
-    botUsername: tgCheck.botUsername,
-    bootstrapWebhookSecret: params.rawEnv.TG_WEBHOOK_SECRET ? undefined : webhookSecret,
-    encryptedBotToken,
-    // Reset ownerChatId only if not fixed via Wrangler secret so user can claim on the new bot
-    ownerChatId: params.rawEnv.TG_CHAT_ID ? dyn.ownerChatId : undefined,
-    pendingClaimCode: claimCode,
-    pendingClaimExpiresAtMs: nowMs + 20 * 60_000,
-  };
-  await saveDynamicSettings(params.rawEnv, nextDyn);
+  dyn.botUsername = check.botUsername;
+  if (!params.rawEnv.TG_WEBHOOK_SECRET) {
+    dyn.bootstrapWebhookSecret = webhookSecret;
+  }
+  dyn.encryptedBotToken = encryptedBotToken;
+  dyn.pendingClaimCode = claimCode;
+  dyn.pendingClaimExpiresAtMs = nowMs + 20 * 60_000;
+  await saveDynamicSettings(params.rawEnv, dyn);
 
   return {
     ok: true,
-    botUsername: tgCheck.botUsername,
-    claimUrl: `https://t.me/${tgCheck.botUsername}?start=${claimCode}`,
+    botUsername: check.botUsername,
+    claimUrl: `https://t.me/${check.botUsername}?start=${claimCode}`,
   };
+}
+
+export async function bindOrRotateGitHubPat(params: {
+  rawEnv: AppEnv;
+  effectiveEnv: AppEnv;
+  githubPat: string;
+}): Promise<{ ok: boolean; error?: string; githubLogin?: string }> {
+  const pat = params.githubPat.trim();
+  const check = await verifyGitHubPat(pat);
+  if (!check.ok) {
+    return { ok: false, error: check.error || "无效的 GitHub PAT" };
+  }
+  const dyn = await loadDynamicSettings(params.rawEnv);
+  dyn.encryptedGithubPat = await encryptSecretValue(params.effectiveEnv, pat);
+  dyn.githubLogin = check.login;
+  dyn.initialized = true;
+  await saveDynamicSettings(params.rawEnv, dyn);
+  return { ok: true, githubLogin: check.login };
 }
 
 export async function loadWizardSession(env: AppEnv): Promise<WizardSessionState> {

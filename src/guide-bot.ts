@@ -225,13 +225,13 @@ function renderGuideStep(
 
   return {
     html: [
-      "🎉 <b>第 3/3 步：打开网页 1 次填完 → 复选框一键批量纳管（30 秒）</b>",
+      "🎉 <b>第 3/3 步：同页 1 次激活并批量勾选仓库（30 秒）</b>",
       "",
       "1. 用浏览器打开第 2 步生成的 <code>https://action-cron-hub.xxx.workers.dev</code>；",
-      "2. 在同一张初始化页粘贴你的 <b>GitHub PAT</b>（仅勾 <code>Actions: Read and write</code>）和可选的 <b>Bot Token</b>，点 <b>「⚡ 一键激活并扫描仓库」</b>；",
-      "3. 页面会自动弹出你所有的 GitHub Actions 仓库（默认已勾选），点一下 <b>「🚀 一键批量纳管」</b> 立即完工！（若绑定了 TG Bot，点页面提示条回 TG 点 <code>Start</code> 即可每天收汇总早报，在 TG <code>/setup</code> 里也支持一键批量纳管。）",
+      "2. 在初始化页粘贴 <b>GitHub Fine-grained PAT</b>（和可选的 <b>Bot Token</b>），点击 <b>「⚡ 一键激活并自动扫描仓库」</b>；",
+      "3. 当页会自动列出你所有的工作流并默认勾好日常任务，点 <b>「🚀 一键批量纳管」</b> 即可一次全部导入（若绑定了 Bot，顺手点绿色链接回 TG 点 Start 认主即可，或在 TG 发 <code>/setup</code> 一键批量纳管）！",
       "",
-      "💡 <i>不确定第 2 步是否部署成功？直接把你的 <code>https://...workers.dev</code> 网址发给我，我立刻帮你做连通性体检！</i>",
+      "💡 <i>也可以直接把仓库链接丢给 Antigravity / Codex / Claude Code 一句话自动部署；不确定是否上线成功？把你的 <code>https://...workers.dev</code> 发给我秒做体检！</i>",
     ].join("\n"),
     markup: {
       inline_keyboard: [

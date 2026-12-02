@@ -66,14 +66,7 @@ export async function loadHubConfig(env: AppEnv): Promise<HubConfig> {
     const parsed = JSON.parse(kvOverride) as HubConfig;
     return normalizeAndValidateConfig(parsed, fallbackTz);
   }
-  const rawDefault = defaultJobsConfig as HubConfig;
-  const realDefaultJobs = (rawDefault.jobs ?? []).filter(
-    (j) => !j.repo.trim().toLowerCase().startsWith("your-username/"),
-  );
-  return normalizeAndValidateConfig(
-    { ...rawDefault, jobs: realDefaultJobs },
-    fallbackTz,
-  );
+  return normalizeAndValidateConfig(defaultJobsConfig as HubConfig, fallbackTz);
 }
 
 export async function loadHubState(env: AppEnv): Promise<HubPersistedState> {

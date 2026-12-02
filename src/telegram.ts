@@ -903,21 +903,29 @@ export async function processTelegramCallback(
     await saveWizardSession(env, session);
 
     const unmanaged = candidates.filter((c) => !c.alreadyManaged);
-    const batchTopRow: TelegramInlineKeyboardButton[][] =
-      unmanaged.length > 0
+    const recommendedBatch = unmanaged.filter((c) => !c.likelyCi);
+    const batchTargets = recommendedBatch.length > 0 ? recommendedBatch : unmanaged;
+
+    const batchRows: TelegramInlineKeyboardButton[][] =
+      batchTargets.length > 0
         ? [
             [
               {
-                text: `⚡ 一键全部按 08:30 纳管 (${unmanaged.length} 个未接入)`,
-                callback_data: "wiz:batch:30 8 * * *",
+                text: `⚡ 一键全部按 08:30 纳管 (${batchTargets.length}个)`,
+                callback_data: "wiz:batchall:30 8 * * *",
               },
+            ],
+            [
+              { text: "🌅 全部按 07:30", callback_data: "wiz:batchall:30 7 * * *" },
+              { text: "🌙 全部按 22:00", callback_data: "wiz:batchall:0 22 * * *" },
             ],
           ]
         : [];
+
     const buttons: TelegramInlineKeyboardButton[] = candidates.slice(0, 12).map((c, idx) => {
       const repoShort = c.repo.split("/")[1] || c.repo;
       return {
-        text: `${c.alreadyManaged ? "✅" : "➕"} ${repoShort} (${c.workflowFile})`,
+        text: `${c.alreadyManaged ? "✅" : c.likelyCi ? "⚙️" : "➕"} ${repoShort} (${c.workflowFile})`,
         callback_data: `wiz:pick:${idx}`,
       };
     });
@@ -928,15 +936,17 @@ export async function processTelegramCallback(
       messageId,
       html: [
         `🔍 <b>GitHub 仓库自动扫描结果</b>`,
-        `共在你最近活跃的仓库中发现 <b>${candidates.length}</b> 个 Actions 工作流（其中 <b>${unmanaged.length}</b> 个尚未纳管）：`,
+        `共在你最近活跃的仓库中发现 <b>${candidates.length}</b> 个 Actions 工作流（<b>${unmanaged.length}</b> 个尚未纳管）：`,
         "",
-        candidates.length > 0
-          ? `👇 可直接点顶部按钮<b>一键批量纳管全部未接入仓库</b>，或单点下方仓库单独设时间：`
-          : `ℹ️ 未扫描到包含 <code>.github/workflows/*.yml</code> 的仓库，请确认 PAT 已授权对应仓库。`,
+        batchTargets.length > 0
+          ? `🚀 点顶部 <b>「⚡ 一键全部按 08:30 纳管」</b> 可一次导入全部 ${batchTargets.length} 个任务（已自动排除 CI/构建脚本）；也可在下方单独点选：`
+          : candidates.length > 0
+            ? `✅ 扫描到的日常任务已全部纳管！你也可以点击下方任意仓库单独修改时间：`
+            : `ℹ️ 未扫描到包含 <code>.github/workflows/*.yml</code> 的仓库，请确认 PAT 已授权对应仓库。`,
       ].join("\n"),
       replyMarkup: {
         inline_keyboard: [
-          ...batchTopRow,
+          ...batchRows,
           ...chunkButtons(buttons, 1),
           [
             { text: "🔄 重新扫描", callback_data: "wiz:scan" },
@@ -948,45 +958,49 @@ export async function processTelegramCallback(
     return;
   }
 
-  if (data.startsWith("wiz:batch:")) {
-    const cron = data.slice(10) || "30 8 * * *";
+  if (data.startsWith("wiz:batchall:")) {
+    const cron = data.slice(13);
     const session = await loadWizardSession(env);
-    const unmanaged = (session.scanCandidates ?? []).filter((c) => !c.alreadyManaged);
-    if (unmanaged.length === 0) {
-      await answerCallbackToast(env, cb.id, "没有待批量接入的仓库，请重新扫描", true);
+    const allCands = session.scanCandidates ?? [];
+    const unmanaged = allCands.filter((c) => !c.alreadyManaged);
+    const recommendedBatch = unmanaged.filter((c) => !c.likelyCi);
+    const targets = recommendedBatch.length > 0 ? recommendedBatch : unmanaged;
+
+    if (targets.length === 0) {
+      await answerCallbackToast(env, cb.id, "没有待批量导入的新仓库，请先点击重新扫描", true);
       return;
     }
 
     const usedIds = new Set(config.jobs.map((j) => j.id));
-    const batchJobs = unmanaged.map((cand) => buildJobFromCandidate(cand, cron, usedIds));
-    await upsertManagedJobsBatch(env, batchJobs);
+    const jobsToUpsert = targets.map((cand) => buildJobFromCandidate(cand, cron, usedIds));
+    const nextCfg = await upsertManagedJobsBatch(env, jobsToUpsert);
 
-    // Mark as managed in session cache
-    session.scanCandidates = (session.scanCandidates ?? []).map((c) => ({
-      ...c,
-      alreadyManaged: true,
-    }));
+    // Mark imported in session cache
+    const importedKeys = new Set(targets.map((c) => `${c.repo}#${c.workflowFile}`));
+    session.scanCandidates = allCands.map((c) =>
+      importedKeys.has(`${c.repo}#${c.workflowFile}`) ? { ...c, alreadyManaged: true } : c,
+    );
     await saveWizardSession(env, session);
 
-    await answerCallbackToast(env, cb.id, `🎉 已一键纳管 ${batchJobs.length} 个仓库！`);
+    await answerCallbackToast(env, cb.id, `🎉 已一键纳管 ${jobsToUpsert.length} 个仓库！`);
     await editOrSendTelegramPanel({
       env,
       chatId,
       messageId,
       html: [
-        `🎉 <b>批量纳管成功（共新增 ${batchJobs.length} 项）！</b>`,
-        `⏱ 默认定时：<code>${escapeHtml(cron)}</code> (${escapeHtml(defaultTz)})`,
+        `🎉 <b>批量纳管完成！一次导入 ${jobsToUpsert.length} 个工作流</b>`,
+        `⏱ 统一调度时间：<code>${escapeHtml(cron)}</code> (${escapeHtml(defaultTz)})`,
         "",
-        ...batchJobs.map(
+        ...jobsToUpsert.map(
           (j) => `• ✅ <b>${escapeHtml(j.name)}</b> (<code>${escapeHtml(j.repo)}</code>)`,
         ),
         "",
-        `💡 <i>如需单独调整某一项的时间，直接发自然语言（如「把 ${escapeHtml(batchJobs[0]?.name || "某任务")} 改到晚上 10 点」）即可！</i>`,
+        `📦 当前共托管 <b>${nextCfg.jobs.length}</b> 个任务，到点自动准时发车并合并推送早报！`,
       ].join("\n"),
       replyMarkup: {
         inline_keyboard: [
           [
-            { text: "🚀 立即全部试跑一次", callback_data: "confirm:runall" },
+            { text: "🚀 立即全跑试一下", callback_data: "confirm:runall" },
             { text: "🎛️ 打开控制中心", callback_data: "panel:home" },
           ],
         ],
@@ -2126,8 +2140,8 @@ export async function handleTelegramWebhook(
   const incomingChatId = String(message.chat.id);
   const trimmedText = message.text.trim();
 
-  // Zero-CLI First-Run Auto-Claim: `/start claim_<hex>` permanently binds the sole admin
-  if (!effectiveEnv.TG_CHAT_ID && trimmedText.toLowerCase().startsWith("/start ")) {
+  // Zero-CLI Auto-Claim: `/start claim_<hex>` binds admin (supports both first-run & later Web-triggered Bot binding)
+  if (!rawEnv.TG_CHAT_ID && trimmedText.toLowerCase().startsWith("/start ")) {
     const claimArg = trimmedText.slice(7).trim();
     const dyn = await loadDynamicSettings(rawEnv);
     const notExpired =
@@ -2146,19 +2160,29 @@ export async function handleTelegramWebhook(
       const claimedEnv: AppEnv = { ...effectiveEnv, TG_CHAT_ID: incomingChatId };
       ctx.waitUntil(
         (async () => {
-          await sendTelegramHtml(
-            claimedEnv,
-            [
-              "🎉 <b>认主成功！你已成为本 action-cron-hub 实例的唯一管理员。</b>",
-              `• 绑定 Chat ID：<code>${escapeHtml(incomingChatId)}</code>`,
-              "• 网页初始化入口已永久锁定关闭，其他任何用户均无法操控本机器人。",
-              "",
-              "👇 接下来直接在下方点「1️⃣ 绑定 GitHub PAT → 2️⃣ 自动扫描仓库」即可完工：",
-            ].join("\n"),
-            incomingChatId,
-          );
-          const wiz = await renderSetupWizardHome(claimedEnv);
-          await sendTelegramHtml(claimedEnv, wiz.html, incomingChatId, wiz.markup);
+          if (claimedEnv.GITHUB_PAT) {
+            const home = await renderHomeDashboardHtml(claimedEnv);
+            await sendTelegramHtml(
+              claimedEnv,
+              `🎉 <b>认主成功！已绑定 Chat ID <code>${escapeHtml(incomingChatId)}</code> 为唯一管理员。</b>\n\n${home.html}`,
+              incomingChatId,
+              buildHomeKeyboard(workerOrigin, claimedEnv.TRIGGER_SECRET),
+            );
+          } else {
+            await sendTelegramHtml(
+              claimedEnv,
+              [
+                "🎉 <b>认主成功！你已成为本 action-cron-hub 实例的唯一管理员。</b>",
+                `• 绑定 Chat ID：<code>${escapeHtml(incomingChatId)}</code>`,
+                "• 网页初始化入口已永久锁定关闭，其他任何用户均无法操控本机器人。",
+                "",
+                "👇 接下来直接在下方点「1️⃣ 绑定 GitHub PAT → 2️⃣ 自动扫描仓库」即可完工：",
+              ].join("\n"),
+              incomingChatId,
+            );
+            const wiz = await renderSetupWizardHome(claimedEnv);
+            await sendTelegramHtml(claimedEnv, wiz.html, incomingChatId, wiz.markup);
+          }
         })().catch((err: unknown) => {
           console.error(
             JSON.stringify({

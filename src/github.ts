@@ -517,6 +517,10 @@ export async function discoverUserWorkflows(params: {
       if (!wfFile.endsWith(".yml") && !wfFile.endsWith(".yaml")) continue;
 
       const key = `${r.full_name}#${wfFile}`;
+      const likelyCi =
+        /^(?:ci|test|tests|release|publish|verify|codeql|lint|build|deploy|pages|empty-commit-keepalive)\.ya?ml$/i.test(
+          wfFile,
+        );
       candidates.push({
         repo: r.full_name,
         repoPrivate: r.private,
@@ -524,6 +528,7 @@ export async function discoverUserWorkflows(params: {
         workflowFile: wfFile,
         defaultBranch: r.default_branch || "main",
         alreadyManaged: params.managedKeys.has(key),
+        likelyCi,
       });
     }
   }

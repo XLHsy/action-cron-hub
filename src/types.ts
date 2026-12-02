@@ -165,6 +165,8 @@ export interface DiscoveredWorkflowCandidate {
   workflowFile: string;
   defaultBranch: string;
   alreadyManaged: boolean;
+  /** True for CI/build/release/empty-keepalive workflows that shouldn't be auto-checked for daily cron. */
+  likelyCi?: boolean;
 }
 
 export interface WizardSessionState {

@@ -164,40 +164,70 @@ export function renderWebAppHtml(): string {
 
     <!-- TAB 1: DASHBOARD -->
     <section id="viewDash">
-      <div id="bootstrapBox" class="auth-box hidden" style="max-width:580px;text-align:left;">
-        <h3 style="margin-bottom:6px;text-align:center;">🚀 1 页完成初始化（免命令行 · 支持批量导库）</h3>
+      <div id="bootstrapBox" class="auth-box hidden" style="max-width:640px;text-align:left;">
+        <h3 style="margin-bottom:6px;text-align:center;">🎉 3 步零命令行 · 初始化你的任务管家</h3>
         <p style="font-size:13px;color:var(--muted);margin-bottom:16px;text-align:center;">
-          在同一页面一次填完即可开始使用——<b>Telegram 机器人支持现在同页绑定，也可以先留空跳过直接用网页版！</b>
+          同页一次配齐，无需反复切换软件！填好 <b>GitHub PAT</b> 即可当页批量勾选仓库上线；<b>Telegram 机器人可同时填，也可直接跳过稍后再绑</b>（或只填 Bot Token 全程在 TG 内完成引导）。
         </p>
-        <div style="display:flex;flex-direction:column;gap:12px;">
+        <div id="bootFormArea" style="display:flex;flex-direction:column;gap:12px;">
           <div class="form-row">
-            <label style="display:flex;justify-content:space-between;align-items:center;">
-              <span>1. GitHub Fine-grained PAT（推荐填写，填完自动扫描仓库批量勾选）</span>
-              <a href="https://github.com/settings/personal-access-tokens/new" target="_blank" rel="noopener" style="font-size:12px;">🔗 去 GitHub 生成 (仅勾 Actions 读写) ↗</a>
-            </label>
-            <input id="bootGithubPat" type="password" class="input" placeholder="粘贴 github_pat_...（AES-256-GCM 加密存储）" />
+            <div style="display:flex;justify-content:space-between;align-items:center;">
+              <label>1. GitHub Fine-grained PAT（推荐填写，用于扫描与触发仓库）</label>
+              <a href="https://github.com/settings/personal-access-tokens/new" target="_blank" rel="noopener" style="font-size:12px;">🔗 去 GitHub 创建 (仅勾选 Actions 读写) ↗</a>
+            </div>
+            <input id="bootGhPat" type="password" class="input" placeholder="粘贴 github_pat_... （AES-256-GCM 加密存储）" />
           </div>
           <div class="form-row">
-            <label style="display:flex;justify-content:space-between;align-items:center;">
-              <span>2. Telegram Bot Token（可选，用于手机收 N 合 1 早报 &amp; TG 按钮遥控；可跳过后绑）</span>
-              <a href="https://t.me/BotFather" target="_blank" rel="noopener" style="font-size:12px;">🤖 @BotFather ↗</a>
-            </label>
-            <input id="bootBotToken" type="password" class="input" placeholder="可选：123456789:AAH...（留空则直接进入纯网页总控台）" />
+            <div style="display:flex;justify-content:space-between;align-items:center;">
+              <label>2. Telegram Bot Token（可选，可跳过进面板后再绑；来自 @BotFather）</label>
+              <a href="https://t.me/BotFather" target="_blank" rel="noopener" style="font-size:12px;">🤖 打开 @BotFather ↗</a>
+            </div>
+            <input id="bootBotToken" type="password" class="input" placeholder="例如：123456789:AAH...（不填则先使用纯网页总控台）" />
           </div>
           <div class="form-row">
-            <label>3. 自定义网页管理密码（可选，留空自动生成并保存在当前浏览器）</label>
-            <input id="bootAdminKey" type="text" class="input" placeholder="留空自动生成随机安全密钥..." />
+            <label>3. 自定义网页管理密钥（可选，留空自动生成并保存在当前浏览器）</label>
+            <input id="bootAdminKey" type="text" class="input" placeholder="留空自动生成高强度随机密钥..." />
           </div>
-          <button id="bootSubmitBtn" class="btn primary" style="justify-content:center;padding:10px 14px;" onclick="runZeroCliBootstrap()">⚡ 一键激活并自动扫描我的仓库</button>
+          <button id="bootSubmitBtn" class="btn primary" style="justify-content:center;padding:10px 14px;" onclick="runZeroCliBootstrap()">⚡ 一键激活并自动扫描我的 GitHub 仓库</button>
         </div>
+
         <div id="bootClaimPanel" class="hidden" style="margin-top:16px;padding:14px;border-radius:12px;background:rgba(34,197,94,.1);border:1px solid rgba(34,197,94,.35);">
-          <div style="font-weight:700;color:#4ade80;margin-bottom:6px;">✅ Bot 激活成功！点击下方按钮在 Telegram 点 Start 认主</div>
-          <p style="font-size:12.5px;color:#cbd5e1;margin-bottom:12px;">
-            点击链接打开你的机器人 <b id="bootBotName"></b> 并点 <b>Start</b>，系统会自动绑定你为唯一管理员并弹出 <code>/setup</code> 扫库向导！
+          <div style="font-weight:700;color:#4ade80;margin-bottom:6px;">✅ Telegram Bot 已激活！点下方按钮在 TG 点 Start 即可认主</div>
+          <p style="font-size:12.5px;color:#cbd5e1;margin-bottom:10px;">
+            打开 <b id="bootBotName"></b> 点击 <b>Start</b> 即可绑定你为唯一管理员（在 TG 发送 <code>/setup</code> 也可随时管理）：
           </p>
           <div style="display:flex;flex-wrap:wrap;gap:8px;">
-            <a id="bootClaimLink" class="btn primary" href="#" target="_blank" rel="noopener">✈️ 打开 Telegram 点击 Start 认主</a>
-            <button class="btn" onclick="checkClaimedAndEnter()">🔄 我已点 Start，进入总控台</button>
+            <a id="bootClaimLink" class="btn primary sm" href="#" target="_blank" rel="noopener">✈️ 打开 Telegram 点击 Start 认主</a>
+            <button class="btn sm" onclick="checkClaimedAndEnter()">🔄 我已在 TG 认主，进入总控台</button>
+          </div>
+        </div>
+
+        <div id="bootScanPanel" class="hidden" style="margin-top:16px;padding-top:16px;border-top:1px solid var(--border);">
+          <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">
+            <span style="font-weight:700;font-size:14.5px;">📦 勾选要定时调度的 GitHub 仓库工作流</span>
+            <div style="display:flex;gap:8px;font-size:12px;">
+              <a href="javascript:void(0)" onclick="toggleBatchChecks('recommended')">全选推荐</a>
+              <a href="javascript:void(0)" onclick="toggleBatchChecks('none')">清空</a>
+            </div>
+          </div>
+          <div id="bootScanList" style="max-height:260px;overflow-y:auto;border:1px solid var(--border);border-radius:10px;padding:6px 12px;background:#0a101f;"></div>
+          <div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-top:12px;justify-content:space-between;">
+            <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+              <span style="font-size:12.5px;color:var(--muted);">统一运行时间 (北京时间)：</span>
+              <select id="bootBatchCronSelect" class="input" style="padding:6px 10px;" onchange="if(this.value)document.getElementById('bootBatchCron').value=this.value">
+                <option value="30 8 * * *">☀️ 每天 08:30 (推荐)</option>
+                <option value="30 7 * * *">🌅 每天 07:30</option>
+                <option value="0 10 * * *">🕙 每天 10:00</option>
+                <option value="30 12 * * *">🕛 每天 12:30</option>
+                <option value="0 22 * * *">🌙 每晚 22:00</option>
+                <option value="">✏️ 自定义 Cron...</option>
+              </select>
+              <input id="bootBatchCron" class="input" style="width:130px;padding:6px 10px;" value="30 8 * * *" />
+            </div>
+            <div style="display:flex;gap:8px;">
+              <button class="btn sm" onclick="finishBootstrapToDash()">跳过，直接进面板</button>
+              <button class="btn primary" onclick="submitBatchFromBootstrap()">🚀 一键批量纳管并进入总控台</button>
+            </div>
           </div>
         </div>
       </div>
@@ -217,11 +247,6 @@ export function renderWebAppHtml(): string {
       </div>
 
       <div id="dashContent" class="hidden">
-        <div id="pendingClaimBanner" class="card hidden" style="margin-top:16px;padding:12px 16px;background:rgba(34,197,94,.1);border-color:rgba(34,197,94,.4);flex-direction:row;align-items:center;justify-content:space-between;flex-wrap:wrap;">
-          <div style="font-size:13.5px;">✈️ <b>Telegram 机器人已绑定就绪：</b>点击右侧按钮打开你的 Bot 点一下 <b>Start</b> 即可完成手机端认主接收早报！</div>
-          <a id="bannerClaimLink" class="btn sm primary" href="#" target="_blank" rel="noopener">✈️ 打开 Telegram 点 Start 认主</a>
-        </div>
-
         <div class="kpis">
           <div class="kpi"><div class="label">📦 托管任务总数</div><div class="val" id="kpiTotal">-</div></div>
           <div class="kpi"><div class="label">✅ 最近运行成功</div><div class="val" style="color:var(--ok)" id="kpiOk">-</div></div>
@@ -232,20 +257,20 @@ export function renderWebAppHtml(): string {
         <div class="card" style="margin-bottom:16px;padding:12px 14px;background:rgba(56,189,248,.06);border-color:rgba(56,189,248,.25);">
           <div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;">
             <span style="font-size:13.5px;font-weight:700;">🤖 AI 自然语言配置：</span>
-            <input id="aiPromptInput" class="input" style="flex:1;min-width:240px;" placeholder="例如：把 B站签到改到每天早上9点15 / 暂停每日备份 / 把 user/repo 的 daily.yml 加进来每晚10点跑" onkeydown="if(event.key==='Enter')submitAiPrompt()" />
+            <input id="aiPromptInput" class="input" style="flex:1;min-width:240px;" placeholder="例如：把小米商城改到每天早上9点15 / 暂停海底捞 / 把 user/repo 的 daily.yml 加进来每晚10点跑" onkeydown="if(event.key==='Enter')submitAiPrompt()" />
             <button class="btn primary sm" onclick="submitAiPrompt()">✨ AI 解析预览</button>
-            <button class="btn sm primary" onclick="scanReposModal()">🔍 自动扫描仓库批量导入</button>
+            <button class="btn sm" onclick="scanReposModal()">🔍 自动扫描 GitHub 仓库</button>
           </div>
         </div>
 
         <div class="toolbar">
           <div style="display:flex;flex-wrap:wrap;gap:8px;">
-            <button class="btn primary" onclick="openJobModal()">➕ 手动添加仓库</button>
+            <button class="btn primary" onclick="openJobModal()">➕ 纳管新仓库</button>
             <button class="btn" onclick="loadDashboard(true)">🔄 实时同步状态</button>
-            <button class="btn" onclick="previewOrSendDigest(false)">📊 预览汇总战报</button>
-            <button class="btn" onclick="previewOrSendDigest(true)">📨 推送早报到 TG</button>
+            <button class="btn" onclick="previewOrSendDigest(false)">📊 预览今日汇总战报</button>
+            <button class="btn" onclick="previewOrSendDigest(true)">📨 推送汇总早报到 TG</button>
             <button class="btn" onclick="runKeepAlive()">🛡️ 60天保活巡检</button>
-            <button class="btn" onclick="promptBindTelegram()">✈️ 绑定/更换 TG Bot</button>
+            <button class="btn" onclick="openTgBindModal()">✈️ 绑定/更换 TG 机器人</button>
           </div>
           <div style="display:flex;gap:8px;">
             <button class="btn" onclick="triggerJob('')">🚀 一键全跑</button>
@@ -428,8 +453,66 @@ export function renderWebAppHtml(): string {
       }
     }
 
+    let lastScannedCandidates = [];
+
+    function renderCandidateChecklistHtml(candidates, prefix) {
+      if (!candidates || candidates.length === 0) {
+        return '<div style="padding:14px 4px;color:var(--muted);font-size:13px;">未扫描到包含 <code>.github/workflows/*.yml</code> 的仓库（可稍后去精选签到广场 Fork 模板）。</div>';
+      }
+      return candidates.map((c, idx) => {
+        const checked = (!c.alreadyManaged && !c.likelyCi) ? "checked" : "";
+        const tag = c.alreadyManaged
+          ? '<span class="badge ok">✅ 已纳管</span>'
+          : (c.likelyCi ? '<span class="badge">⚙️ CI/构建</span>' : '<span class="badge warn">➕ 待纳管</span>');
+        return '<label style="display:flex;justify-content:space-between;align-items:center;gap:10px;padding:8px 2px;border-bottom:1px solid rgba(255,255,255,.06);cursor:pointer;font-size:13px;">' +
+          '<div style="display:flex;align-items:center;gap:8px;">' +
+            '<input type="checkbox" class="' + prefix + '-chk" data-idx="' + idx + '" ' + checked + ' />' +
+            '<span><b>' + esc(c.repo) + '</b> · <code>' + esc(c.workflowFile) + '</code></span>' +
+          '</div>' +
+          tag +
+        '</label>';
+      }).join("");
+    }
+
+    function buildJobsPayloadFromChecked(checkboxClass, cron) {
+      const boxes = Array.from(document.querySelectorAll("." + checkboxClass + ":checked"));
+      const usedIds = new Set();
+      return boxes.map(box => {
+        const c = lastScannedCandidates[Number(box.getAttribute("data-idx"))];
+        if (!c) return null;
+        const repoBase = c.repo.split("/")[1] || "job";
+        let baseId = repoBase.toLowerCase().replace(/-(?:daily-)?checkin$/i, "").replace(/[^a-z0-9-]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 18) || "job";
+        let id = baseId;
+        if (usedIds.has(id)) {
+          const wfSlug = c.workflowFile.replace(/\\.ya?ml$/i, "").toLowerCase().replace(/[^a-z0-9-]+/g, "-").slice(0, 8);
+          id = wfSlug ? (baseId + "-" + wfSlug) : (baseId + "-2");
+        }
+        let n = 2;
+        while (usedIds.has(id)) { id = baseId + "-" + (n++); }
+        usedIds.add(id);
+        const name = (c.workflowName && !/\\.ya?ml$/i.test(c.workflowName)) ? c.workflowName : repoBase;
+        return {
+          id,
+          name,
+          repo: c.repo,
+          workflow: c.workflowFile,
+          ref: c.defaultBranch || "main",
+          cron: cron || "30 8 * * *",
+          keepAlive: true,
+          maxRetries: 1,
+        };
+      }).filter(Boolean);
+    }
+
+    function toggleBatchChecks(mode) {
+      document.querySelectorAll(".boot-chk, .modal-chk").forEach(el => {
+        const c = lastScannedCandidates[Number(el.getAttribute("data-idx"))];
+        el.checked = mode === "recommended" ? Boolean(c && !c.alreadyManaged && !c.likelyCi) : false;
+      });
+    }
+
     async function runZeroCliBootstrap() {
-      const githubPat = document.getElementById("bootGithubPat").value.trim();
+      const githubPat = document.getElementById("bootGhPat").value.trim();
       const botToken = document.getElementById("bootBotToken").value.trim();
       const adminKey = document.getElementById("bootAdminKey").value.trim();
       if (!githubPat && !botToken) {
@@ -437,7 +520,7 @@ export function renderWebAppHtml(): string {
       }
       const btn = document.getElementById("bootSubmitBtn");
       btn.disabled = true;
-      btn.textContent = "⏳ 正在校验配置并完成初始化...";
+      btn.textContent = "⏳ 正在验证密钥并初始化实例...";
       try {
         const resp = await fetch("/api/bootstrap", {
           method: "POST",
@@ -448,59 +531,49 @@ export function renderWebAppHtml(): string {
         if (!resp.ok || !data.ok) throw new Error(data.error || ("HTTP " + resp.status));
         if (data.triggerSecret) localStorage.setItem(STORAGE_KEY, data.triggerSecret);
 
-        if (data.pureWebReady) {
-          document.getElementById("bootstrapBox").classList.add("hidden");
-          if (data.claimUrl) {
-            const banner = document.getElementById("pendingClaimBanner");
-            document.getElementById("bannerClaimLink").href = data.claimUrl;
-            banner.classList.remove("hidden");
-          }
-          await loadDashboard(false);
-          showToast("🎉 激活成功！正在自动扫描你的 GitHub 仓库...");
-          scanReposModal();
-          return;
+        if (data.claimUrl && data.botUsername) {
+          document.getElementById("bootBotName").textContent = "@" + data.botUsername;
+          document.getElementById("bootClaimLink").href = data.claimUrl;
+          document.getElementById("bootClaimPanel").classList.remove("hidden");
         }
 
-        document.getElementById("bootBotName").textContent = "@" + data.botUsername;
-        document.getElementById("bootClaimLink").href = data.claimUrl;
-        document.getElementById("bootClaimPanel").classList.remove("hidden");
-        showToast("✅ Bot 激活成功！请点击绿色按钮去 TG 点 Start 认主");
+        if (githubPat) {
+          document.getElementById("bootFormArea").classList.add("hidden");
+          showToast("✅ 初始化成功！正在自动扫描你的 GitHub 仓库...");
+          const disc = await apiFetch("/api/discover");
+          lastScannedCandidates = disc.candidates || [];
+          document.getElementById("bootScanList").innerHTML = renderCandidateChecklistHtml(lastScannedCandidates, "boot");
+          document.getElementById("bootScanPanel").classList.remove("hidden");
+        } else {
+          showToast("✅ Bot 已绑定！请点击绿色按钮去 Telegram 点 Start 认主");
+        }
       } catch (e) {
         showToast("❌ " + e.message);
       } finally {
         btn.disabled = false;
-        btn.textContent = "⚡ 一键激活并自动扫描我的仓库";
+        btn.textContent = "⚡ 一键激活并自动扫描我的 GitHub 仓库";
       }
     }
 
-    async function promptBindTelegram() {
-      const html =
-        '<div style="display:flex;flex-direction:column;gap:10px;">' +
-          '<p style="font-size:13px;color:var(--muted);">粘贴从 <a href="https://t.me/BotFather" target="_blank">@BotFather</a> 获取的 Bot Token，系统会自动注册 Webhook 与菜单并生成专属认主链接：</p>' +
-          '<input id="bindTgInput" type="password" class="input" placeholder="123456789:AAH..." />' +
-          '<div><button class="btn primary" onclick="submitBindTelegram()">⚡ 绑定并生成 TG 认主链接</button></div>' +
-          '<div id="bindTgResult"></div>' +
-        '</div>';
-      openTextModal("✈️ 绑定 / 更换 Telegram 机器人", html, "");
-    }
-
-    async function submitBindTelegram() {
-      const botToken = document.getElementById("bindTgInput").value.trim();
-      if (!botToken) return showToast("请输入 Bot Token");
+    async function submitBatchFromBootstrap() {
+      const cron = document.getElementById("bootBatchCron").value.trim() || "30 8 * * *";
+      const jobs = buildJobsPayloadFromChecked("boot-chk", cron);
+      if (jobs.length === 0) return finishBootstrapToDash();
       try {
-        showToast("⏳ 正在校验并注册 Webhook...");
-        const res = await apiFetch("/api/settings/telegram", {
+        showToast("🚀 正在一键批量纳管 " + jobs.length + " 个仓库...");
+        await apiFetch("/api/jobs/batch", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ botToken }),
+          body: JSON.stringify({ jobs }),
         });
-        document.getElementById("bindTgResult").innerHTML =
-          '<div style="margin-top:8px;padding:12px;border-radius:10px;background:rgba(34,197,94,.12);border:1px solid rgba(34,197,94,.35);">' +
-            '✅ 已成功绑定 <b>@' + esc(res.botUsername) + '</b>！最后一步请点击下方按钮在 Telegram 点 <b>Start</b> 完成认主：<br/><br/>' +
-            '<a class="btn primary sm" href="' + esc(res.claimUrl) + '" target="_blank" rel="noopener">✈️ 打开 Telegram 点击 Start 认主</a>' +
-          '</div>';
-        showToast("✅ Webhook 已注册！");
+        showToast("🎉 已成功纳管 " + jobs.length + " 个任务！");
+        finishBootstrapToDash();
       } catch (e) { showToast("❌ " + e.message); }
+    }
+
+    function finishBootstrapToDash() {
+      document.getElementById("bootstrapBox").classList.add("hidden");
+      loadDashboard(false);
     }
 
     async function checkClaimedAndEnter() {
@@ -508,7 +581,7 @@ export function renderWebAppHtml(): string {
       if (resp.initialized) {
         document.getElementById("bootstrapBox").classList.add("hidden");
         loadDashboard(false);
-        showToast("🎉 认主成功，欢迎进入总控台！");
+        showToast("🎉 欢迎进入任务总控台！");
       } else {
         showToast("⏳ 尚未检测到认主，请先点击绿色链接在 Telegram 点 Start");
       }
@@ -701,103 +774,71 @@ export function renderWebAppHtml(): string {
       } catch (e) { showToast("❌ " + e.message); }
     }
 
-    let lastScannedCandidates = [];
-    let currentExistingIds = [];
-
     async function scanReposModal() {
       try {
         showToast("🔍 正在扫描你 GitHub 账号下的工作流...");
-        const [disc, dash] = await Promise.all([
-          apiFetch("/api/discover"),
-          apiFetch("/api/dashboard"),
-        ]);
-        lastScannedCandidates = disc.candidates || [];
-        currentExistingIds = (dash.config?.jobs || []).map(j => j.id);
-
-        if (lastScannedCandidates.length === 0) {
-          openTextModal("🔍 自动发现的 GitHub Actions 仓库", "未扫描到包含 <code>.github/workflows/*.yml</code> 的仓库，请确认 PAT 权限已勾选 Actions: Read and write。", "");
-          return;
-        }
-
-        const unmanagedCount = lastScannedCandidates.filter(c => !c.alreadyManaged).length;
-        const rows = lastScannedCandidates.map((c, idx) => {
-          const checkedAttr = c.alreadyManaged ? "" : "checked";
-          const statusTag = c.alreadyManaged
-            ? '<span class="badge ok">✅ 已纳管</span>'
-            : '<span class="badge warn">🆕 待接入</span>';
-          return '<label style="display:flex;justify-content:space-between;align-items:center;gap:10px;padding:9px 6px;border-bottom:1px solid var(--border);cursor:pointer;">' +
-            '<div style="display:flex;align-items:center;gap:9px;">' +
-              '<input type="checkbox" class="cand-chk" data-idx="' + idx + '" ' + checkedAttr + ' style="width:16px;height:16px;accent-color:#38bdf8;" />' +
-              '<div><b>' + esc(c.repo) + '</b> ' + (c.repoPrivate ? '🔒' : '🌐') + ' · <code>' + esc(c.workflowFile) + '</code></div>' +
-            '</div>' +
-            statusTag +
-          '</label>';
-        }).join("");
-
-        const controls =
-          '<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;font-size:12.5px;">' +
-            '<span>共发现 <b>' + lastScannedCandidates.length + '</b> 个工作流（默认已勾选 <b>' + unmanagedCount + '</b> 个未纳管项）</span>' +
-            '<div style="display:flex;gap:10px;">' +
-              '<a href="javascript:void(0)" onclick="toggleAllScanChks(true)">全选</a>' +
-              '<a href="javascript:void(0)" onclick="toggleAllScanChks(false)">清空</a>' +
-            '</div>' +
-          '</div>' +
-          '<div style="max-height:42vh;overflow-y:auto;border:1px solid var(--border);border-radius:10px;padding:4px 8px;background:#0a1020;">' + rows + '</div>' +
-          '<div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;justify-content:space-between;margin-top:12px;padding-top:10px;border-top:1px solid var(--border);">' +
-            '<div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">' +
-              '<span style="font-size:12.5px;color:var(--muted);">统一定时(北京时间):</span>' +
-              '<select class="input" style="padding:6px 8px;" onchange="document.getElementById(\\'batchCronInput\\').value=this.value">' +
-                '<option value="30 8 * * *" selected>☀️ 每天 08:30</option>' +
-                '<option value="30 7 * * *">🌅 每天 07:30</option>' +
-                '<option value="0 10 * * *">🕙 每天 10:00</option>' +
-                '<option value="30 12 * * *">🕛 每天 12:30</option>' +
-                '<option value="0 22 * * *">🌙 每晚 22:00</option>' +
-              '</select>' +
-              '<input id="batchCronInput" class="input" style="width:120px;padding:6px 8px;" value="30 8 * * *" />' +
-            '</div>' +
-            '<button class="btn primary" onclick="submitBatchImport()">🚀 一键批量纳管选中项</button>' +
-          '</div>';
-
-        openTextModal("🔍 批量勾选接入 GitHub Actions 仓库", controls, "");
+        const res = await apiFetch("/api/discover");
+        lastScannedCandidates = res.candidates || [];
+        const checklist = renderCandidateChecklistHtml(lastScannedCandidates, "modal");
+        const footer = lastScannedCandidates.length > 0
+          ? '<div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;justify-content:space-between;margin-top:14px;padding-top:12px;border-top:1px solid var(--border);">' +
+              '<div style="display:flex;align-items:center;gap:8px;">' +
+                '<span style="font-size:12.5px;color:var(--muted);">批量定时：</span>' +
+                '<input id="modalBatchCron" class="input" style="width:130px;padding:6px 10px;" value="30 8 * * *" />' +
+                '<a href="javascript:void(0)" style="font-size:12px;" onclick="toggleBatchChecks(\\'recommended\\')">全选推荐</a>' +
+                '<a href="javascript:void(0)" style="font-size:12px;" onclick="toggleBatchChecks(\\'none\\')">清空</a>' +
+              '</div>' +
+              '<button class="btn primary sm" onclick="submitBatchFromModal()">🚀 一键批量纳管勾选仓库</button>' +
+            '</div>'
+          : '';
+        openTextModal("🔍 自动发现的 GitHub Actions 仓库（勾选一键批量接入）", checklist + footer, "");
       } catch (e) { showToast("❌ " + e.message); }
     }
 
-    function toggleAllScanChks(checked) {
-      document.querySelectorAll(".cand-chk").forEach(el => { el.checked = checked; });
-    }
-
-    async function submitBatchImport() {
-      const cron = (document.getElementById("batchCronInput")?.value || "30 8 * * *").trim();
-      const chks = Array.from(document.querySelectorAll(".cand-chk")).filter(el => el.checked);
-      if (chks.length === 0) return showToast("请至少勾选 1 个要纳管的工作流");
-
-      const used = new Set(currentExistingIds);
-      const jobs = chks.map(el => {
-        const c = lastScannedCandidates[Number(el.getAttribute("data-idx"))];
-        const repoBase = c.repo.split("/")[1] || "job";
-        const baseSlug = repoBase.toLowerCase().replace(/-(?:daily-)?checkin$/i, "").replace(/[^a-z0-9-]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 18) || "job";
-        let id = baseSlug;
-        if (used.has(id)) {
-          const wfSlug = c.workflowFile.replace(/\\.ya?ml$/i, "").toLowerCase().replace(/[^a-z0-9-]+/g, "-").slice(0, 10);
-          id = wfSlug ? (baseSlug + "-" + wfSlug).slice(0, 26) : (baseSlug + "-2");
-          let n = 2;
-          while (used.has(id)) id = baseSlug + "-" + (n++);
-        }
-        used.add(id);
-        const name = (c.workflowName && !/\\.ya?ml$/i.test(c.workflowName)) ? c.workflowName : repoBase;
-        return { id, name, repo: c.repo, workflow: c.workflowFile, ref: c.defaultBranch || "main", cron, keepAlive: true, maxRetries: 1 };
-      });
-
+    async function submitBatchFromModal() {
+      const cron = (document.getElementById("modalBatchCron")?.value || "30 8 * * *").trim();
+      const jobs = buildJobsPayloadFromChecked("modal-chk", cron);
+      if (jobs.length === 0) return showToast("请先勾选至少 1 个要接入的仓库");
       try {
-        showToast("⏳ 正在批量写入 " + jobs.length + " 个任务...");
         await apiFetch("/api/jobs/batch", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ jobs }),
         });
         closeModal("textModal");
-        showToast("🎉 成功批量纳管 " + jobs.length + " 个仓库！");
+        showToast("🎉 已批量接入 " + jobs.length + " 个仓库！");
         loadDashboard(false);
+      } catch (e) { showToast("❌ " + e.message); }
+    }
+
+    function openTgBindModal() {
+      const html =
+        '<p style="font-size:13px;color:var(--muted);margin-bottom:12px;">' +
+          '如果在首次初始化时跳过了 Telegram，或者想更换新机器人，请在下方粘贴从 <a href="https://t.me/BotFather" target="_blank" rel="noopener">@BotFather</a> 获取的 Bot Token：' +
+        '</p>' +
+        '<div style="display:flex;gap:8px;">' +
+          '<input id="bindTgTokenInput" type="password" class="input" style="flex:1;" placeholder="123456789:AAH..." />' +
+          '<button class="btn primary" onclick="submitTgBindModal()">⚡ 绑定并生成认主链接</button>' +
+        '</div>' +
+        '<div id="bindTgResult" style="margin-top:14px;"></div>';
+      openTextModal("✈️ 绑定 / 更换 Telegram 机器人", html, "");
+    }
+
+    async function submitTgBindModal() {
+      const botToken = (document.getElementById("bindTgTokenInput")?.value || "").trim();
+      if (!botToken) return showToast("请粘贴 Bot Token");
+      try {
+        showToast("⏳ 正在注册 Telegram Webhook 与指令菜单...");
+        const res = await apiFetch("/api/settings/telegram", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ botToken }),
+        });
+        document.getElementById("bindTgResult").innerHTML =
+          '<div class="tip" style="border-color:rgba(34,197,94,.4);background:rgba(34,197,94,.1);color:#e2e8f0;">' +
+            '✅ 已成功绑定 <b>@' + esc(res.botUsername) + '</b>！请点击下方按钮打开 Telegram 点 <b>Start</b> 完成管理员认主：<br/><br/>' +
+            '<a class="btn primary sm" href="' + esc(res.claimUrl) + '" target="_blank" rel="noopener">✈️ 打开 Telegram 点击 Start 认主</a>' +
+          '</div>';
       } catch (e) { showToast("❌ " + e.message); }
     }
 
