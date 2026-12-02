@@ -1,9 +1,7 @@
-import { timingSafeEqual as nodeTimingSafeEqual } from "node:crypto";
-
 /**
  * Constant-time secret verification using Web Crypto SHA-256 + timingSafeEqual.
- * Uses Cloudflare Workers' `crypto.subtle.timingSafeEqual` in workerd and
- * falls back to `node:crypto` `timingSafeEqual` under Node.js test runtimes.
+ * Uses Cloudflare Workers' native `crypto.subtle.timingSafeEqual` in workerd and
+ * falls back to a fixed-32-byte digest bitwise comparison under test runtimes.
  */
 export async function verifySecretToken(
   provided: string | null | undefined,
@@ -23,8 +21,14 @@ export async function verifySecretToken(
     return crypto.subtle.timingSafeEqual(providedDigest, expectedDigest);
   }
 
-  return nodeTimingSafeEqual(
-    new Uint8Array(providedDigest),
-    new Uint8Array(expectedDigest),
-  );
+  const a = new Uint8Array(providedDigest);
+  const b = new Uint8Array(expectedDigest);
+  if (a.byteLength !== b.byteLength) {
+    return false;
+  }
+  let diff = 0;
+  for (let i = 0; i < a.byteLength; i++) {
+    diff |= (a[i] ?? 0) ^ (b[i] ?? 0);
+  }
+  return diff === 0;
 }
