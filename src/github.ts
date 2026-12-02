@@ -1,0 +1,416 @@
+import type {
+  GitHubWorkflowInfo,
+  GitHubWorkflowJob,
+  GitHubWorkflowRun,
+} from "./types";
+
+const GITHUB_API_BASE = "https://api.github.com";
+const USER_AGENT = "action-cron-hub/1.0";
+const DEFAULT_MAX_LOG_BYTES = 65_536; // 64 KB sliding tail window to protect 128 MB Worker memory limit
+
+export function parseRepoSlug(repo: string): { owner: string; name: string } {
+  const trimmed = repo.trim();
+  const match = /^([\w.-]+)\/([\w.-]+)$/.exec(trimmed);
+  if (!match || !match[1] || !match[2]) {
+    throw new Error(`Invalid GitHub repo slug "${repo}" (expected "owner/repo")`);
+  }
+  return { owner: match[1], name: match[2] };
+}
+
+function buildGitHubHeaders(pat: string): HeadersInit {
+  return {
+    Authorization: `Bearer ${pat}`,
+    Accept: "application/vnd.github+json",
+    "X-GitHub-Api-Version": "2022-11-28",
+    "User-Agent": USER_AGENT,
+  };
+}
+
+/**
+ * Reads at most the last `maxBytes` bytes from a streaming `Response` body without
+ * buffering the entire response in memory. Safe on multi-megabyte Action job logs.
+ */
+export async function readResponseTailText(
+  response: Response,
+  maxBytes = DEFAULT_MAX_LOG_BYTES,
+): Promise<{ text: string; truncated: boolean }> {
+  if (!response.body) {
+    return { text: "", truncated: false };
+  }
+
+  const reader = response.body.getReader();
+  let ring = new Uint8Array(0);
+  let totalRead = 0;
+
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value || value.byteLength === 0) continue;
+
+      totalRead += value.byteLength;
+      if (value.byteLength >= maxBytes) {
+        ring = value.slice(value.byteLength - maxBytes);
+      } else if (ring.byteLength + value.byteLength <= maxBytes) {
+        const merged = new Uint8Array(ring.byteLength + value.byteLength);
+        merged.set(ring, 0);
+        merged.set(value, ring.byteLength);
+        ring = merged;
+      } else {
+        const keepFromOld = maxBytes - value.byteLength;
+        const merged = new Uint8Array(maxBytes);
+        merged.set(ring.subarray(ring.byteLength - keepFromOld), 0);
+        merged.set(value, keepFromOld);
+        ring = merged;
+      }
+    }
+  } finally {
+    reader.releaseLock();
+  }
+
+  const truncated = totalRead > maxBytes;
+  const decoded = new TextDecoder("utf-8").decode(ring);
+  if (!truncated) {
+    return { text: decoded, truncated: false };
+  }
+
+  // Drop potentially partial first line when slicing mid-stream
+  const firstNewline = decoded.indexOf("\n");
+  return {
+    text: firstNewline >= 0 ? decoded.slice(firstNewline + 1) : decoded,
+    truncated: true,
+  };
+}
+
+async function readBoundedError(response: Response, maxChars = 280): Promise<string> {
+  const { text } = await readResponseTailText(response, 4096);
+  return text.replace(/\s+/g, " ").trim().slice(0, maxChars);
+}
+
+/**
+ * Cleans raw GitHub Actions job logs:
+ * - Strips leading UTC timestamps (`2026-12-02T00:31:12.1234567Z `) and ANSI color escapes
+ * - Skips verbose `##[group] ... ##[endgroup]` runner setup/env blocks while preserving `##[error]`
+ * - Stops before `Post job cleanup.` teardown noise
+ */
+export function extractCleanActionLog(
+  rawLog: string,
+  options: { maxLines: number; forDigest?: boolean; extractRegex?: string } = {
+    maxLines: 20,
+  },
+): string {
+  const lines = rawLog.replace(/\r\n/g, "\n").split("\n");
+  const cleaned: string[] = [];
+  let inGroup = false;
+
+  for (const rawLine of lines) {
+    const stripped = rawLine
+      .replace(/^\uFEFF/, "")
+      .replace(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z\s?/, "")
+      // eslint-disable-next-line no-control-regex
+      .replace(/\x1b\[[0-9;]*[a-zA-Z]/g, "")
+      .trimEnd();
+
+    if (stripped.startsWith("##[group]")) {
+      inGroup = true;
+      continue;
+    }
+    if (stripped.startsWith("##[endgroup]")) {
+      inGroup = false;
+      continue;
+    }
+    if (stripped === "Post job cleanup." || stripped === "Cleaning up orphan processes") {
+      break;
+    }
+
+    if (inGroup && !stripped.startsWith("##[error]")) {
+      continue;
+    }
+
+    const trimmed = stripped.trim();
+    if (!trimmed) continue;
+
+    if (stripped.startsWith("##[command]")) continue;
+    if (trimmed.startsWith("Current runner version:")) continue;
+    if (trimmed === "未配置 TG_BOT_TOKEN 或 TG_CHAT_ID，跳过通知") continue;
+
+    if (options.forDigest) {
+      // Skip decorative divider lines in compact digest mode
+      if (/^[=\-*_]{8,}$/.test(trimmed)) continue;
+    }
+
+    cleaned.push(stripped.replace(/^##\[error\]\s*/, "❌ "));
+  }
+
+  let filtered = cleaned;
+  if (options.extractRegex) {
+    try {
+      const regex = new RegExp(options.extractRegex, "i");
+      const matched = cleaned.filter((line) => regex.test(line));
+      if (matched.length > 0) {
+        filtered = matched;
+      }
+    } catch {
+      // Ignore invalid user regex and fall back to standard tail lines
+    }
+  }
+
+  return filtered.slice(-options.maxLines).join("\n");
+}
+
+export async function dispatchWorkflow(params: {
+  pat: string;
+  repo: string;
+  workflow: string;
+  ref: string;
+  inputs?: Record<string, string>;
+}): Promise<{ ok: boolean; status: number; errorDetail?: string }> {
+  const { owner, name } = parseRepoSlug(params.repo);
+  const url = `${GITHUB_API_BASE}/repos/${owner}/${name}/actions/workflows/${encodeURIComponent(params.workflow)}/dispatches`;
+
+  const payload: { ref: string; inputs?: Record<string, string> } = {
+    ref: params.ref,
+  };
+  if (params.inputs && Object.keys(params.inputs).length > 0) {
+    payload.inputs = params.inputs;
+  }
+
+  const resp = await fetch(url, {
+    method: "POST",
+    headers: {
+      ...buildGitHubHeaders(params.pat),
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify(payload),
+  });
+
+  if (resp.status === 204) {
+    await resp.body?.cancel();
+    return { ok: true, status: 204 };
+  }
+
+  const errorDetail = await readBoundedError(resp);
+  return {
+    ok: false,
+    status: resp.status,
+    errorDetail: `HTTP ${resp.status}${errorDetail ? `: ${errorDetail}` : ""}`,
+  };
+}
+
+export async function findMatchingWorkflowRun(params: {
+  pat: string;
+  repo: string;
+  workflow: string;
+  ref: string;
+  dispatchedAtIso: string;
+}): Promise<GitHubWorkflowRun | null> {
+  const { owner, name } = parseRepoSlug(params.repo);
+  // Allow 20 seconds clock skew before dispatch timestamp
+  const sinceMs = Math.max(0, Date.parse(params.dispatchedAtIso) - 20_000);
+  const sinceIso = new Date(sinceMs).toISOString().replace(/\.\d{3}Z$/, "Z");
+
+  const url =
+    `${GITHUB_API_BASE}/repos/${owner}/${name}/actions/workflows/${encodeURIComponent(params.workflow)}/runs` +
+    `?per_page=10&created=${encodeURIComponent(`>=${sinceIso}`)}`;
+
+  const resp = await fetch(url, {
+    headers: buildGitHubHeaders(params.pat),
+  });
+
+  if (!resp.ok) {
+    await resp.body?.cancel();
+    return null;
+  }
+
+  const data = (await resp.json()) as { workflow_runs?: GitHubWorkflowRun[] };
+  const runs = data.workflow_runs ?? [];
+
+  const matched = runs.find(
+    (run) =>
+      (!run.head_branch || run.head_branch === params.ref) &&
+      Date.parse(run.created_at) >= sinceMs,
+  );
+  return matched ?? runs[0] ?? null;
+}
+
+export async function getLatestWorkflowRun(params: {
+  pat: string;
+  repo: string;
+  workflow: string;
+}): Promise<GitHubWorkflowRun | null> {
+  const { owner, name } = parseRepoSlug(params.repo);
+  const url = `${GITHUB_API_BASE}/repos/${owner}/${name}/actions/workflows/${encodeURIComponent(params.workflow)}/runs?per_page=1`;
+
+  const resp = await fetch(url, {
+    headers: buildGitHubHeaders(params.pat),
+  });
+
+  if (!resp.ok) {
+    await resp.body?.cancel();
+    return null;
+  }
+
+  const data = (await resp.json()) as { workflow_runs?: GitHubWorkflowRun[] };
+  return data.workflow_runs?.[0] ?? null;
+}
+
+export async function getWorkflowRun(params: {
+  pat: string;
+  repo: string;
+  runId: number;
+}): Promise<GitHubWorkflowRun | null> {
+  const { owner, name } = parseRepoSlug(params.repo);
+  const url = `${GITHUB_API_BASE}/repos/${owner}/${name}/actions/runs/${params.runId}`;
+
+  const resp = await fetch(url, {
+    headers: buildGitHubHeaders(params.pat),
+  });
+
+  if (!resp.ok) {
+    await resp.body?.cancel();
+    return null;
+  }
+
+  return (await resp.json()) as GitHubWorkflowRun;
+}
+
+export async function rerunFailedJobs(params: {
+  pat: string;
+  repo: string;
+  runId: number;
+}): Promise<boolean> {
+  const { owner, name } = parseRepoSlug(params.repo);
+  const url = `${GITHUB_API_BASE}/repos/${owner}/${name}/actions/runs/${params.runId}/rerun-failed-jobs`;
+
+  const resp = await fetch(url, {
+    method: "POST",
+    headers: buildGitHubHeaders(params.pat),
+  });
+  await resp.body?.cancel();
+  return resp.status === 201;
+}
+
+/**
+ * Downloads the tail of a workflow run's job log.
+ * Uses `redirect: "manual"` on GitHub's `/logs` endpoint because GitHub returns a 302
+ * to Azure Blob Storage SAS URLs, which reject requests carrying GitHub's `Authorization` header.
+ */
+export async function fetchRunLogTail(params: {
+  pat: string;
+  repo: string;
+  runId: number;
+  maxLines: number;
+  forDigest?: boolean;
+  extractRegex?: string;
+}): Promise<string> {
+  const { owner, name } = parseRepoSlug(params.repo);
+  const jobsUrl = `${GITHUB_API_BASE}/repos/${owner}/${name}/actions/runs/${params.runId}/jobs?per_page=10`;
+
+  const jobsResp = await fetch(jobsUrl, {
+    headers: buildGitHubHeaders(params.pat),
+  });
+  if (!jobsResp.ok) {
+    await jobsResp.body?.cancel();
+    return "";
+  }
+
+  const jobsData = (await jobsResp.json()) as { jobs?: GitHubWorkflowJob[] };
+  const jobs = jobsData.jobs ?? [];
+  if (jobs.length === 0) {
+    return "";
+  }
+
+  // Prefer failed job log when diagnosing failures; otherwise use latest job
+  const targetJob =
+    jobs.find((j) => j.conclusion === "failure" || j.conclusion === "timed_out") ??
+    jobs[jobs.length - 1];
+  if (!targetJob) return "";
+
+  const logEndpoint = `${GITHUB_API_BASE}/repos/${owner}/${name}/actions/jobs/${targetJob.id}/logs`;
+  const redirectResp = await fetch(logEndpoint, {
+    headers: buildGitHubHeaders(params.pat),
+    redirect: "manual",
+  });
+
+  let finalResp: Response;
+  if (
+    redirectResp.status >= 300 &&
+    redirectResp.status < 400 &&
+    redirectResp.headers.get("Location")
+  ) {
+    const signedBlobUrl = redirectResp.headers.get("Location")!;
+    await redirectResp.body?.cancel();
+    // Crucial: do NOT send GitHub `Authorization` header to Azure Blob SAS URL
+    finalResp = await fetch(signedBlobUrl, {
+      headers: { "User-Agent": USER_AGENT },
+    });
+  } else {
+    finalResp = redirectResp;
+  }
+
+  if (!finalResp.ok) {
+    await finalResp.body?.cancel();
+    return "";
+  }
+
+  const { text } = await readResponseTailText(finalResp, DEFAULT_MAX_LOG_BYTES);
+  return extractCleanActionLog(text, {
+    maxLines: params.maxLines,
+    forDigest: params.forDigest,
+    extractRegex: params.extractRegex,
+  });
+}
+
+/**
+ * Checks whether a workflow was disabled due to GitHub's 60-day repository inactivity policy
+ * and automatically re-enables it via `PUT .../enable`.
+ */
+export async function ensureWorkflowActive(params: {
+  pat: string;
+  repo: string;
+  workflow: string;
+}): Promise<{
+  repo: string;
+  workflow: string;
+  previousState: string;
+  reEnabled: boolean;
+}> {
+  const { owner, name } = parseRepoSlug(params.repo);
+  const baseUrl = `${GITHUB_API_BASE}/repos/${owner}/${name}/actions/workflows/${encodeURIComponent(params.workflow)}`;
+
+  const infoResp = await fetch(baseUrl, {
+    headers: buildGitHubHeaders(params.pat),
+  });
+  if (!infoResp.ok) {
+    await infoResp.body?.cancel();
+    return {
+      repo: params.repo,
+      workflow: params.workflow,
+      previousState: `http_${infoResp.status}`,
+      reEnabled: false,
+    };
+  }
+
+  const info = (await infoResp.json()) as GitHubWorkflowInfo;
+  if (info.state !== "disabled_inactivity") {
+    return {
+      repo: params.repo,
+      workflow: params.workflow,
+      previousState: info.state,
+      reEnabled: false,
+    };
+  }
+
+  const enableResp = await fetch(`${baseUrl}/enable`, {
+    method: "PUT",
+    headers: buildGitHubHeaders(params.pat),
+  });
+  await enableResp.body?.cancel();
+
+  return {
+    repo: params.repo,
+    workflow: params.workflow,
+    previousState: info.state,
+    reEnabled: enableResp.status === 204,
+  };
+}

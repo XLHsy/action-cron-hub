@@ -1,0 +1,45 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "action-cron-hub",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-12-02",
+  "compatibility_flags": [
+    "nodejs_compat"
+  ],
+  "workers_dev": true,
+  "triggers": {
+    // Single 5-minute heartbeat driving unlimited timezone-aware schedules (~0.28% of free daily Worker invocations)
+    "crons": [
+      "*/5 * * * *"
+    ]
+  },
+  "observability": {
+    "enabled": true,
+    "logs": {
+      "enabled": true,
+      "head_sampling_rate": 1
+    },
+    "traces": {
+      "enabled": true,
+      "head_sampling_rate": 1
+    }
+  },
+  "kv_namespaces": [
+    {
+      // Replace `id` with the namespace ID returned by: npx wrangler kv namespace create STATE_KV
+      "binding": "STATE_KV",
+      "id": "00000000000000000000000000000000"
+    }
+  ],
+  "vars": {
+    "DEFAULT_TIMEZONE": "Asia/Shanghai",
+    "LOG_TAIL_LINES": "8",
+    "PAT_EXPIRES_AT": ""
+  }
+  // Secrets (never put in config; set via `npx wrangler secret put <NAME>`):
+  // - GITHUB_PAT          (Fine-grained PAT with Actions: Read and write)
+  // - TG_BOT_TOKEN        (Telegram Bot token from @BotFather)
+  // - TG_CHAT_ID          (Authorized Telegram numeric user/group chat ID)
+  // - TG_WEBHOOK_SECRET   (Random secret verified on X-Telegram-Bot-Api-Secret-Token)
+  // - TRIGGER_SECRET      (Optional Bearer token for POST /api/trigger)
+}

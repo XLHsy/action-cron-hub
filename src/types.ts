@@ -1,0 +1,174 @@
+export interface JobConfig {
+  /** Unique short identifier used in Telegram commands (e.g. `/run db-backup`, `/logs db-backup`). */
+  id: string;
+  /** Human-readable display name shown in reports. */
+  name: string;
+  /** GitHub repository in `owner/repo` format. */
+  repo: string;
+  /** Workflow file name (e.g. `daily.yml`) or numeric workflow ID. */
+  workflow: string;
+  /** Git branch or tag ref to dispatch on (defaults to `"main"`). */
+  ref?: string;
+  /** 5-field standard cron schedule (e.g. `"30 8 * * *"`). */
+  cron: string;
+  /** Optional per-job IANA timezone override (e.g. `"Asia/Shanghai"`). */
+  timezone?: string;
+  /** Optional `workflow_dispatch` string inputs. */
+  inputs?: Record<string, string>;
+  /** Number of automatic `rerun-failed-jobs` attempts on failure (defaults to `1`). */
+  maxRetries?: number;
+  /** Maximum minutes to wait for completion before marking timed out (defaults to `75`). */
+  timeoutMinutes?: number;
+  /** Automatically re-enable workflows disabled by GitHub's 60-day inactivity rule (defaults to `true`). */
+  keepAlive?: boolean;
+  /** Optional regex string to filter key lines in the batch digest summary. */
+  extractRegex?: string;
+  /** Static enable switch in config (defaults to `true`). */
+  enabled?: boolean;
+}
+
+export interface HubConfig {
+  title?: string;
+  timezone?: string;
+  jobs: JobConfig[];
+}
+
+export type RunTrackerStatus =
+  | "dispatched"
+  | "running"
+  | "completed"
+  | "dispatch_failed"
+  | "missed"
+  | "timed_out";
+
+export type GitHubRunConclusion =
+  | "success"
+  | "failure"
+  | "cancelled"
+  | "skipped"
+  | "timed_out"
+  | "action_required"
+  | "neutral"
+  | "stale"
+  | null;
+
+export interface JobRunTracker {
+  jobId: string;
+  jobName: string;
+  repo: string;
+  workflow: string;
+  ref: string;
+  inputs?: Record<string, string>;
+  extractRegex?: string;
+  dispatchedAt: string;
+  status: RunTrackerStatus;
+  conclusion: GitHubRunConclusion;
+  runId?: number;
+  htmlUrl?: string;
+  startedAt?: string;
+  completedAt?: string;
+  redeliverCount: number;
+  retryCount: number;
+  maxRetries: number;
+  timeoutMinutes: number;
+  errorDetail?: string;
+  logSummary?: string;
+}
+
+export interface ActiveBatch {
+  batchId: string;
+  source: "cron" | "telegram" | "http";
+  label: string;
+  createdAt: string;
+  items: JobRunTracker[];
+}
+
+export interface LatestRunSummary {
+  jobId: string;
+  status: RunTrackerStatus;
+  conclusion: GitHubRunConclusion;
+  finishedAt: string;
+  durationSeconds?: number;
+  htmlUrl?: string;
+  summary?: string;
+}
+
+export interface HubPersistedState {
+  /** Maps `jobId` -> last matched UTC minute epoch (ms) to prevent duplicate triggers. */
+  firedMap: Record<string, number>;
+  /** Job IDs paused dynamically via Telegram `/pause <id>`. */
+  pausedJobs: string[];
+  /** Currently tracked workflow batches awaiting completion & digest notification. */
+  activeBatches: ActiveBatch[];
+  /** Latest completed run snapshot per job ID for instant `/status` rendering. */
+  latestRuns: Record<string, LatestRunSummary>;
+  /** ISO timestamp of the last 60-day inactivity keepalive sweep. */
+  lastKeepAliveAt?: string;
+}
+
+export interface RuntimeSecrets {
+  GITHUB_PAT?: string;
+  TG_BOT_TOKEN?: string;
+  TG_CHAT_ID?: string;
+  TG_WEBHOOK_SECRET?: string;
+  TRIGGER_SECRET?: string;
+}
+
+export type AppEnv = Omit<
+  Env,
+  "DEFAULT_TIMEZONE" | "LOG_TAIL_LINES" | "PAT_EXPIRES_AT"
+> & {
+  DEFAULT_TIMEZONE?: string;
+  LOG_TAIL_LINES?: string;
+  PAT_EXPIRES_AT?: string;
+} & RuntimeSecrets;
+
+export interface GitHubWorkflowRun {
+  id: number;
+  name?: string;
+  head_branch?: string;
+  event?: string;
+  status: "queued" | "in_progress" | "completed" | "waiting" | "requested" | "pending";
+  conclusion: GitHubRunConclusion;
+  html_url: string;
+  created_at: string;
+  updated_at: string;
+  run_started_at?: string;
+}
+
+export interface GitHubWorkflowJob {
+  id: number;
+  name: string;
+  status: string;
+  conclusion: GitHubRunConclusion;
+  started_at?: string;
+  completed_at?: string;
+}
+
+export interface GitHubWorkflowInfo {
+  id: number;
+  name: string;
+  path: string;
+  state:
+    | "active"
+    | "deleted"
+    | "disabled_fork"
+    | "disabled_inactivity"
+    | "disabled_manually";
+}
+
+export interface TelegramUpdate {
+  update_id: number;
+  message?: {
+    message_id: number;
+    text?: string;
+    chat: {
+      id: number;
+      type: string;
+    };
+    from?: {
+      id: number;
+      username?: string;
+    };
+  };
+}

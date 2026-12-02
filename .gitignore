@@ -1,0 +1,22 @@
+# Dependencies
+node_modules/
+
+# Wrangler & Cloudflare local state
+.wrangler/
+.dev.vars
+.env
+.env.*
+!.env.example
+!.dev.vars.example
+
+# Personal / local deployment overrides (never commit private repo lists or IDs)
+wrangler.local.jsonc
+jobs.local.json
+deploy.local.*
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+*.log
+coverage/
+dist/

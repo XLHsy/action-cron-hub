@@ -1,0 +1,174 @@
+# action-cron-hub
+
+**专治 GitHub Actions 定时任务「高峰期延迟、静默丢单、60 天被停用、通知刷屏、手机难查日志」的零成本 Cloudflare Worker 管家。**
+
+[简体中文](./README.md) | [English](./README.en.md)
+
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
+[![Cloudflare Workers](https://img.shields.io/badge/Cloudflare_Workers-100%25_Free_Tier-F38020?logo=cloudflare&logoColor=white)](https://workers.cloudflare.com/)
+[![TypeScript](https://img.shields.io/badge/TypeScript-Strict-3178C6?logo=typescript&logoColor=white)](./tsconfig.json)
+[![Runtime Dependencies](https://img.shields.io/badge/Runtime_Deps-0-success)](./package.json)
+
+---
+
+## 为什么需要 `action-cron-hub`？
+
+很多开发者在 GitHub Actions 上托管每日备份、数据同步、爬虫巡检或自动任务，但几乎都踩过以下 5 个深坑：
+
+| 常见痛点 | 原生 GitHub `on: schedule` | 简陋触发脚本 | **action-cron-hub** |
+| :--- | :--- | :--- | :--- |
+| **UTC 00:xx 高峰期排队延迟数小时甚至静默丢单** | ❌ 经常延迟/丢单 | ✅ 走 `workflow_dispatch` | ✅ **准点走 `workflow_dispatch` 秒级发车** |
+| **多时区配置 & Cloudflare 免费版最多 5 个 Cron 限制** | ❌ 仅支持 UTC | ❌ 受限于 5 条规则 | ✅ **单心跳驱动无限个任务，原生支持 `Asia/Shanghai`** |
+| **触发后没跑起来 / 偶发网络抖动报错** | ❌ 无人知晓 | ❌ 发完即忘 | ✅ **3 分钟漏跑自动补发 + `rerun-failed-jobs` 自动重试** |
+| **10 个仓库每天早上连响 10 条通知轰炸** | ❌ 各自为战 | ❌ 无状态追踪 | ✅ **等快慢任务全部跑完后发「N 合 1」汇总早报 + 提取关键结果** |
+| **公开/Fork 仓库 60 天无提交被自动停用定时任务** | ❌ 静默停用 | ❌ 无法感知 | ✅ **每周自动巡检并调用官方 API 重新激活保活** |
+| **出门在外想重跑任务或看报错原因** | ❌ 手机翻网页极难受 | ❌ 无交互 | ✅ **Telegram 聊天框直接 `/run`、`/logs` 看末尾日志、`/pause` 暂停** |
+
+---
+
+## 工作原理
+
+```mermaid
+flowchart LR
+    CF["Cloudflare Cron<br/>(*/5 * * * *)"] --> Hub["action-cron-hub<br/>(Worker + KV 状态机)"]
+    TG["Telegram 手机端<br/>(/status /run /logs /pause)"] <-->|"Webhook (SHA-256 常量时间鉴权)"| Hub
+    Hub -->|"1. 准点触发 workflow_dispatch"| GH["GitHub Actions<br/>(无限个私有/公开仓库)"]
+    Hub -->|"2. 轮询状态 · 漏跑补发 · 失败重跑"| GH
+    Hub -->|"3. 流式拉取关键日志 & 60 天防休眠"| GH
+    Hub -->|"4. 快慢任务全结束后推送 N 合 1 战报"| TG
+```
+
+### 100% 跑在 Cloudflare 免费额度内（极致省配额设计）
+- **Worker 请求数**：`*/5 * * * *` 每天仅唤醒 `288` 次，占免费额度（100,000 次/天）的 **`0.28%`**。
+- **KV 写入次数**：采用「滑动窗口 + 空闲零写入」状态机设计——没有任务触发时 **KV 写入为 `0`**，每天仅消耗约 `5~15` 次写入（占免费额度 1,000 次/天的 **`~1%`**）。
+- **内存安全流式日志**：自动处理 GitHub Actions 日志 `302` 跳转 Azure Blob SAS 签名鉴权冲突，并通过 `64 KB` 环形流式窗口读取末尾日志，哪怕构建日志高达 100 MB 也绝不撑爆 Worker 内存。
+
+---
+
+## 5 分钟快速部署
+
+### 1. 准备 GitHub Fine-grained PAT（最小权限原则）
+前往 GitHub **Settings → Developer settings → Personal access tokens → Fine-grained tokens → Generate new token**：
+- **Repository access**：选择你要调度的仓库（或 All repositories）。
+- **Repository permissions**：仅需勾选 **`Actions` → `Read and write`**（`Metadata` 会自动设为 `Read-only`，无需授予代码读写权限，极度安全！）。
+
+### 2. 克隆项目并创建 Cloudflare KV
+```bash
+git clone https://github.com/XLHsy/action-cron-hub.git
+cd action-cron-hub
+npm install
+
+# 登录 Cloudflare 并创建状态存储 KV
+npx wrangler login
+npx wrangler kv namespace create STATE_KV
+```
+将终端输出的 `id` 填入 [`wrangler.jsonc`](./wrangler.jsonc) 的 `kv_namespaces[0].id` 中。（可选：在 `vars.PAT_EXPIRES_AT` 中填入 Token 到期日如 `"2027-03-01"`，到期前 14 天早报会自动提醒续期。）
+
+### 3. 编辑任务清单 `jobs.config.json`
+直接按北京时间（`Asia/Shanghai`）编写你的任务，无需再手动减 8 小时换算 UTC：
+
+```json
+{
+  "title": "📋 每日自动任务早报",
+  "timezone": "Asia/Shanghai",
+  "jobs": [
+    {
+      "id": "db-backup",
+      "name": "数据库每日快照",
+      "repo": "your-name/infra-backups",
+      "workflow": "daily_backup.yml",
+      "ref": "main",
+      "cron": "30 8 * * *",
+      "maxRetries": 1,
+      "timeoutMinutes": 30,
+      "keepAlive": true
+    },
+    {
+      "id": "long-task",
+      "name": "长耗时同步任务",
+      "repo": "your-name/data-sync",
+      "workflow": "sync.yml",
+      "cron": "30 8 * * *",
+      "inputs": {
+        "target_minutes": "45"
+      },
+      "timeoutMinutes": 75
+    }
+  ]
+}
+```
+
+> [!TIP]
+> **保持被调度仓库精简**：接入 `action-cron-hub` 后，你的各个目标仓库工作流只需保留 `on: workflow_dispatch:` 并将关键结果直接 `print` / `echo` 到标准输出即可——**不再需要每个仓库单独写 `Notify Telegram` 推送步骤**，管家会自动过滤掉 GitHub Runner 环境噪音并提取你的脚本输出合成 1 条早报！
+>
+> **隐私进阶用法**：如果你 Fork 了本公开仓库，不想把自己的私有仓库名字提交到 Git，可以将你的专属 JSON 直接写入 KV 键 `config:jobs`（`npx wrangler kv key put --binding=STATE_KV "config:jobs" --path=jobs.local.json --remote`），系统会自动优先读取 KV 配置！
+
+### 4. 配置加密 Secrets 并一键部署
+```bash
+npx wrangler secret put GITHUB_PAT
+npx wrangler secret put TG_BOT_TOKEN
+npx wrangler secret put TG_CHAT_ID
+# 生成一个随机串作为 Telegram Webhook 验签密钥（如 openssl rand -hex 24）
+npx wrangler secret put TG_WEBHOOK_SECRET
+
+# 部署上线
+npm run deploy
+```
+
+### 5. 一键绑定 Telegram 交互控制台与命令菜单
+```bash
+TG_BOT_TOKEN="你的BotToken" \
+TG_WEBHOOK_SECRET="你刚才设置的Webhook密钥" \
+WORKER_URL="https://action-cron-hub.<你的子域名>.workers.dev" \
+npm run register-webhook
+```
+
+现在打开你的 Telegram 机器人对话框，输入 `/` 即可呼出完整菜单！
+
+---
+
+## Telegram 交互命令一览
+
+| 命令 | 说明 | 示例 |
+| :--- | :--- | :--- |
+| `/status` | 查看所有任务的启用/暂停状态、Cron 表达式及最近一次运行耗时与链接 | `/status` |
+| `/run <id\|all> [k=v]` | 立即触发单个或全部任务，支持动态透传 `workflow_dispatch` 的 `inputs` 参数 | `/run long-task target_minutes=15` |
+| `/logs <id> [行数]` | 直接在聊天框拉取该任务最近一次运行的干净末尾日志（默认 20 行，最高 50 行） | `/logs db-backup 30` |
+| `/pause <id>` | 临时暂停某任务的定时触发（实时写入 KV，无需改代码重部署） | `/pause db-backup` |
+| `/resume <id>` | 恢复被暂停的任务 | `/resume db-backup` |
+| `/keepalive` | 立即手动巡检所有托管仓库，自动唤醒因 60 天无提交被停用的工作流 | `/keepalive` |
+
+---
+
+## `jobs.config.json` 字段说明
+
+| 字段 | 类型 | 必填 | 默认值 | 说明 |
+| :--- | :--- | :---: | :---: | :--- |
+| `id` | `string` | ✅ | - | 短别名（字母/数字/连字符），用于 `/run <id>`、`/logs <id>` |
+| `name` | `string` | ✅ | - | 战报中展示的中文/可读名称 |
+| `repo` | `string` | ✅ | - | GitHub 仓库路径，格式 `owner/repo` |
+| `workflow` | `string` | ✅ | - | `.github/workflows/` 下的文件名（如 `daily.yml`）或数字 ID |
+| `cron` | `string` | ✅ | - | 标准 5 段式 Cron（`分 时 日 月 周`），支持 `*/n`、`a-b`、`MON-FRI` |
+| `timezone` | `string` | ❌ | 全局 `timezone` | 单任务独立 IANA 时区（如 `Asia/Shanghai`、`America/New_York`） |
+| `ref` | `string` | ❌ | `"main"` | 触发分支或 Tag 名 |
+| `inputs` | `Record<string, string>` | ❌ | - | 传给 `workflow_dispatch` 的默认参数字典 |
+| `maxRetries` | `number` | ❌ | `1` | 运行结论为 `failure`/`timed_out` 时自动调 `rerun-failed-jobs` 的次数 |
+| `timeoutMinutes` | `number` | ❌ | `75` | 批次汇总最长等待分钟数（适配 45 分钟以上的长任务） |
+| `keepAlive` | `boolean` | ❌ | `true` | 是否参与每周 60 天防休眠巡检与自动唤醒 |
+| `extractRegex` | `string` | ❌ | - | 可选正则表达式，仅提取匹配的重点日志行放入汇总早报 |
+| `enabled` | `boolean` | ❌ | `true` | 静态开关（设为 `false` 则停用定时与 `all` 触发） |
+
+---
+
+## 本地开发与测试
+
+```bash
+npm run cf-typegen   # 根据 wrangler.jsonc 重新生成强类型定义
+npm run typecheck    # TypeScript 严格模式检查
+npm test             # 运行 Vitest 单元与状态机集成测试
+npm run dev          # 本地启动 Wrangler 调试环境
+```
+
+## License
+
+[MIT](./LICENSE)

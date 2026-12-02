@@ -1,0 +1,43 @@
+{
+  "title": "📋 GitHub Actions 定时任务日报",
+  "timezone": "Asia/Shanghai",
+  "jobs": [
+    {
+      "id": "db-backup",
+      "name": "生产数据库每日快照",
+      "repo": "your-username/infra-backups",
+      "workflow": "daily_backup.yml",
+      "ref": "main",
+      "cron": "30 8 * * *",
+      "maxRetries": 1,
+      "timeoutMinutes": 30,
+      "keepAlive": true
+    },
+    {
+      "id": "rss-digest",
+      "name": "早间科技资讯聚合",
+      "repo": "your-username/morning-rss-digest",
+      "workflow": "digest.yml",
+      "ref": "main",
+      "cron": "30 8 * * *",
+      "inputs": {
+        "max_items": "20"
+      },
+      "maxRetries": 1,
+      "timeoutMinutes": 15,
+      "keepAlive": true
+    },
+    {
+      "id": "weekly-audit",
+      "name": "每周依赖安全巡检",
+      "repo": "your-username/web-monorepo",
+      "workflow": "security_audit.yml",
+      "ref": "main",
+      "cron": "0 10 * * 1",
+      "timezone": "Asia/Shanghai",
+      "maxRetries": 0,
+      "timeoutMinutes": 45,
+      "keepAlive": true
+    }
+  ]
+}
