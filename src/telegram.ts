@@ -15,7 +15,12 @@ import {
   getLatestWorkflowRun,
   verifyGitHubPat,
 } from "./github";
-import { removeManagedJob, upsertManagedJob } from "./job-store";
+import {
+  buildJobFromCandidate,
+  removeManagedJob,
+  upsertManagedJob,
+  upsertManagedJobsBatch,
+} from "./job-store";
 import {
   generateLiveDigestHtml,
   runKeepAliveSweep,
@@ -898,6 +903,17 @@ export async function processTelegramCallback(
     await saveWizardSession(env, session);
 
     const unmanaged = candidates.filter((c) => !c.alreadyManaged);
+    const batchTopRow: TelegramInlineKeyboardButton[][] =
+      unmanaged.length > 0
+        ? [
+            [
+              {
+                text: `⚡ 一键全部按 08:30 纳管 (${unmanaged.length} 个未接入)`,
+                callback_data: "wiz:batch:30 8 * * *",
+              },
+            ],
+          ]
+        : [];
     const buttons: TelegramInlineKeyboardButton[] = candidates.slice(0, 12).map((c, idx) => {
       const repoShort = c.repo.split("/")[1] || c.repo;
       return {
@@ -915,15 +931,63 @@ export async function processTelegramCallback(
         `共在你最近活跃的仓库中发现 <b>${candidates.length}</b> 个 Actions 工作流（其中 <b>${unmanaged.length}</b> 个尚未纳管）：`,
         "",
         candidates.length > 0
-          ? `👇 点击带 <code>➕</code> 的仓库即可一键选择时间并接入管家：`
+          ? `👇 可直接点顶部按钮<b>一键批量纳管全部未接入仓库</b>，或单点下方仓库单独设时间：`
           : `ℹ️ 未扫描到包含 <code>.github/workflows/*.yml</code> 的仓库，请确认 PAT 已授权对应仓库。`,
       ].join("\n"),
       replyMarkup: {
         inline_keyboard: [
+          ...batchTopRow,
           ...chunkButtons(buttons, 1),
           [
             { text: "🔄 重新扫描", callback_data: "wiz:scan" },
             { text: "⬅️ 返回配置向导", callback_data: "wiz:home" },
+          ],
+        ],
+      },
+    });
+    return;
+  }
+
+  if (data.startsWith("wiz:batch:")) {
+    const cron = data.slice(10) || "30 8 * * *";
+    const session = await loadWizardSession(env);
+    const unmanaged = (session.scanCandidates ?? []).filter((c) => !c.alreadyManaged);
+    if (unmanaged.length === 0) {
+      await answerCallbackToast(env, cb.id, "没有待批量接入的仓库，请重新扫描", true);
+      return;
+    }
+
+    const usedIds = new Set(config.jobs.map((j) => j.id));
+    const batchJobs = unmanaged.map((cand) => buildJobFromCandidate(cand, cron, usedIds));
+    await upsertManagedJobsBatch(env, batchJobs);
+
+    // Mark as managed in session cache
+    session.scanCandidates = (session.scanCandidates ?? []).map((c) => ({
+      ...c,
+      alreadyManaged: true,
+    }));
+    await saveWizardSession(env, session);
+
+    await answerCallbackToast(env, cb.id, `🎉 已一键纳管 ${batchJobs.length} 个仓库！`);
+    await editOrSendTelegramPanel({
+      env,
+      chatId,
+      messageId,
+      html: [
+        `🎉 <b>批量纳管成功（共新增 ${batchJobs.length} 项）！</b>`,
+        `⏱ 默认定时：<code>${escapeHtml(cron)}</code> (${escapeHtml(defaultTz)})`,
+        "",
+        ...batchJobs.map(
+          (j) => `• ✅ <b>${escapeHtml(j.name)}</b> (<code>${escapeHtml(j.repo)}</code>)`,
+        ),
+        "",
+        `💡 <i>如需单独调整某一项的时间，直接发自然语言（如「把 ${escapeHtml(batchJobs[0]?.name || "某任务")} 改到晚上 10 点」）即可！</i>`,
+      ].join("\n"),
+      replyMarkup: {
+        inline_keyboard: [
+          [
+            { text: "🚀 立即全部试跑一次", callback_data: "confirm:runall" },
+            { text: "🎛️ 打开控制中心", callback_data: "panel:home" },
           ],
         ],
       },

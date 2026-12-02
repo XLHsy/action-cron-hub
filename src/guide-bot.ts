@@ -225,12 +225,11 @@ function renderGuideStep(
 
   return {
     html: [
-      "🎉 <b>第 3/3 步：打开网页激活 Bot → 回到自己的 Bot 扫库纳管（1 分钟）</b>",
+      "🎉 <b>第 3/3 步：打开网页 1 次填完 → 复选框一键批量纳管（30 秒）</b>",
       "",
       "1. 用浏览器打开第 2 步生成的 <code>https://action-cron-hub.xxx.workers.dev</code>；",
-      "2. 在自动弹出的「首次初始化向导」中粘贴你的 <b>Bot Token</b>，点击 <b>「一键激活并生成认主链接」</b>；",
-      "3. 点击页面给出的 <b>Telegram 专属认主链接</b>，在你的专属机器人里点 <b>Start</b> → 自动认主并弹出 <code>/setup</code>；",
-      "4. 按你的专属机器人提示粘贴 GitHub Fine-grained PAT（自动加密并撤回消息）→ 点「自动扫描仓库」勾选举要调度的仓库即可完工！",
+      "2. 在同一张初始化页粘贴你的 <b>GitHub PAT</b>（仅勾 <code>Actions: Read and write</code>）和可选的 <b>Bot Token</b>，点 <b>「⚡ 一键激活并扫描仓库」</b>；",
+      "3. 页面会自动弹出你所有的 GitHub Actions 仓库（默认已勾选），点一下 <b>「🚀 一键批量纳管」</b> 立即完工！（若绑定了 TG Bot，点页面提示条回 TG 点 <code>Start</code> 即可每天收汇总早报，在 TG <code>/setup</code> 里也支持一键批量纳管。）",
       "",
       "💡 <i>不确定第 2 步是否部署成功？直接把你的 <code>https://...workers.dev</code> 网址发给我，我立刻帮你做连通性体检！</i>",
     ].join("\n"),

@@ -2,9 +2,18 @@ import { applyAiConfigPlan, planConfigFromNaturalLanguage } from "./ai-config";
 import { CATALOG_CATEGORIES, RECOMMENDED_ACTIONS } from "./catalog";
 import { loadHubConfig, loadHubState, saveHubState } from "./config";
 import { verifySecretToken } from "./crypto";
-import { discoverUserWorkflows, fetchRunLogTail, getLatestWorkflowRun } from "./github";
+import {
+  discoverUserWorkflows,
+  fetchRunLogTail,
+  getLatestWorkflowRun,
+  verifyGitHubPat,
+} from "./github";
 import { handleGuideBotWebhook } from "./guide-bot";
-import { removeManagedJob, upsertManagedJob } from "./job-store";
+import {
+  removeManagedJob,
+  upsertManagedJob,
+  upsertManagedJobsBatch,
+} from "./job-store";
 import {
   generateLiveDigestHtml,
   runKeepAliveSweep,
@@ -13,10 +22,13 @@ import {
   triggerManualBatch,
 } from "./scheduler";
 import {
+  bindTelegramBotAuthenticated,
   bootstrapHubInstance,
   computeBootstrapStatus,
+  encryptSecretValue,
   loadDynamicSettings,
   resolveEffectiveEnv,
+  saveDynamicSettings,
 } from "./settings";
 import { handleTelegramWebhook, sendTelegramHtml } from "./telegram";
 import type { AiConfigPlan, AppEnv, JobConfig } from "./types";
@@ -52,7 +64,7 @@ export default {
         return Response.json({
           ok: true,
           service: "action-cron-hub",
-          version: "1.3.0",
+          version: "1.4.0",
           mode: isGuideMode ? "guide" : "hub",
         });
       }
@@ -87,19 +99,21 @@ export default {
         });
       }
 
-      // Zero-CLI one-time bootstrap endpoint (hard-locked permanently once owner claims or env secrets exist)
+      // Zero-CLI one-time bootstrap endpoint (hard-locked permanently once initialized)
       if (request.method === "POST" && url.pathname === "/api/bootstrap") {
         if (isGuideMode) {
           return Response.json({ error: "Guide mode does not support hub bootstrap" }, { status: 400 });
         }
         const body = (await request.json()) as {
+          githubPat?: string;
           botToken?: string;
           adminKey?: string;
         };
         const res = await bootstrapHubInstance({
           rawEnv: env,
           workerOrigin: url.origin,
-          botToken: body.botToken || "",
+          githubPat: body.githubPat,
+          botToken: body.botToken,
           customAdminKey: body.adminKey,
         });
         return Response.json(res, { status: res.ok ? 200 : 400 });
@@ -257,6 +271,51 @@ export default {
               { status: 400 },
             );
           }
+        }
+
+        if (request.method === "POST" && url.pathname === "/api/jobs/batch") {
+          const body = (await request.json()) as { jobs?: JobConfig[] };
+          if (!Array.isArray(body.jobs) || body.jobs.length === 0) {
+            return Response.json({ error: "jobs array is required" }, { status: 400 });
+          }
+          try {
+            const res = await upsertManagedJobsBatch(effectiveEnv, body.jobs);
+            return Response.json({ ok: true, ...res });
+          } catch (err) {
+            return Response.json(
+              { error: err instanceof Error ? err.message : String(err) },
+              { status: 400 },
+            );
+          }
+        }
+
+        if (request.method === "POST" && url.pathname === "/api/settings/telegram") {
+          const body = (await request.json()) as { botToken?: string };
+          const res = await bindTelegramBotAuthenticated({
+            rawEnv: env,
+            effectiveEnv,
+            workerOrigin: url.origin,
+            botToken: body.botToken || "",
+          });
+          return Response.json(res, { status: res.ok ? 200 : 400 });
+        }
+
+        if (request.method === "POST" && url.pathname === "/api/settings/pat") {
+          const body = (await request.json()) as { githubPat?: string };
+          const pat = body.githubPat?.trim() || "";
+          const check = await verifyGitHubPat(pat);
+          if (!check.ok) {
+            return Response.json(
+              { error: `GitHub PAT 校验失败：${check.error || "无效 Token"}` },
+              { status: 400 },
+            );
+          }
+          const dyn = await loadDynamicSettings(env);
+          dyn.initialized = true;
+          dyn.githubLogin = check.login;
+          dyn.encryptedGithubPat = await encryptSecretValue(effectiveEnv, pat);
+          await saveDynamicSettings(env, dyn);
+          return Response.json({ ok: true, githubLogin: check.login });
         }
 
         if (request.method === "DELETE" && url.pathname === "/api/jobs") {

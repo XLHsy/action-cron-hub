@@ -1,12 +1,14 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { loadHubConfig } from "../src/config";
 import { processGuideMessage } from "../src/guide-bot";
 import {
   bootstrapHubInstance,
   computeBootstrapStatus,
   loadDynamicSettings,
   resolveEffectiveEnv,
+  saveWizardSession,
 } from "../src/settings";
-import { handleTelegramWebhook } from "../src/telegram";
+import { handleTelegramWebhook, processTelegramCallback } from "../src/telegram";
 import type { AppEnv } from "../src/types";
 
 function createMockKv() {
@@ -191,5 +193,89 @@ describe("Zero-CLI Bootstrap, Owner Auto-Claim & Public Guide Bot", () => {
     });
     expect(sentTexts[2]).toContain("Worker 部署体检通过");
     expect(sentTexts[2]).toContain("v1.3.0");
+  });
+
+  it("supports PAT-only zero-Telegram Web bootstrap and 1-tap Telegram batch repo import without placeholder leaks", async () => {
+    const { kv } = createMockKv();
+    const rawEnv: AppEnv = {
+      STATE_KV: kv,
+      DEFAULT_TIMEZONE: "Asia/Shanghai",
+    };
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = String(input);
+      if (url === "https://api.github.com/user") {
+        return Response.json({ login: "demo-owner" });
+      }
+      if (url.includes("api.telegram.org")) {
+        return Response.json({ ok: true });
+      }
+      return new Response("not found", { status: 404 });
+    });
+
+    // 1. Fresh config strips unedited `your-username/*` template placeholders
+    const freshCfg = await loadHubConfig(rawEnv);
+    expect(freshCfg.jobs).toHaveLength(0);
+
+    // 2. Bootstrap with ONLY GitHub PAT (skipping Telegram completely)
+    const boot = await bootstrapHubInstance({
+      rawEnv,
+      workerOrigin: "https://pure-web.example.workers.dev",
+      githubPat: "github_pat_pure_web_token_1234567890",
+    });
+    expect(boot.ok).toBe(true);
+    expect(boot.pureWebReady).toBe(true);
+    expect(boot.githubLogin).toBe("demo-owner");
+    expect(boot.claimUrl).toBeUndefined();
+
+    // Immediately locked against repeat unauthenticated bootstrap
+    const repeat = await bootstrapHubInstance({
+      rawEnv,
+      workerOrigin: "https://pure-web.example.workers.dev",
+      githubPat: "github_pat_attacker_token_1234567890",
+    });
+    expect(repeat.ok).toBe(false);
+
+    const effective = await resolveEffectiveEnv(rawEnv);
+    expect(effective.GITHUB_PAT).toBe("github_pat_pure_web_token_1234567890");
+
+    // 3. Test 1-tap Telegram batch import (`wiz:batch:30 8 * * *`) with duplicate repo names
+    const tgEnv: AppEnv = { ...effective, TG_BOT_TOKEN: "123:bot", TG_CHAT_ID: "999" };
+    await saveWizardSession(tgEnv, {
+      scanCandidates: [
+        {
+          repo: "demo-owner/bili-daily-checkin",
+          repoPrivate: true,
+          workflowName: "B站每日签到",
+          workflowFile: "daily.yml",
+          defaultBranch: "main",
+          alreadyManaged: false,
+        },
+        {
+          repo: "demo-owner/bili-daily-checkin",
+          repoPrivate: true,
+          workflowName: "weekly.yml",
+          workflowFile: "weekly.yml",
+          defaultBranch: "main",
+          alreadyManaged: false,
+        },
+      ],
+    });
+
+    await processTelegramCallback(
+      {
+        id: "cb-batch-1",
+        data: "wiz:batch:30 8 * * *",
+        from: { id: 999 },
+        message: { message_id: 50, chat: { id: 999, type: "private" } },
+      },
+      tgEnv,
+      "https://pure-web.example.workers.dev",
+    );
+
+    const afterBatch = await loadHubConfig(tgEnv);
+    expect(afterBatch.jobs).toHaveLength(2);
+    expect(afterBatch.jobs[0]?.id).toBe("bili");
+    expect(afterBatch.jobs[1]?.id).toBe("bili-weekly");
   });
 });

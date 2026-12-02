@@ -41,47 +41,35 @@ Ask the user **only** for:
 1. **`TG_BOT_TOKEN`** (created via `@BotFather` -> `/newbot` on Telegram).
 2. *(Optional)* **`GITHUB_PAT`** and **`TG_CHAT_ID`** — if the user does not have their numeric `TG_CHAT_ID` or `GITHUB_PAT` handy yet, **do NOT block deployment**! You can deploy without secrets and let the zero-CLI `/api/bootstrap` flow handle owner auto-claim and `/setup` in Telegram.
 
-### Step 4: Deploy & Auto-Bind Telegram Webhook
+### Step 4: Deploy & Auto-Bind in 1 Request
 
-#### Path A — Zero-Chat-ID Fast Path (User only gave `TG_BOT_TOKEN`, or hasn't given it yet)
-1. Deploy the Worker first:
+1. Deploy the Worker:
    ```bash
    npm run deploy
    ```
    Note the deployed URL `https://action-cron-hub.<subdomain>.workers.dev`.
-2. If the user provided `TG_BOT_TOKEN`, call the one-time bootstrap endpoint directly to register the Telegram Webhook, slash commands, and generate the one-time owner claim link:
+2. Call `POST /api/bootstrap` with `{ githubPat, botToken }` (either or both may be provided — Telegram is optional!):
    ```bash
    node -e '
    (async () => {
      const res = await fetch(process.env.WORKER_URL + "/api/bootstrap", {
        method: "POST",
        headers: { "Content-Type": "application/json" },
-       body: JSON.stringify({ botToken: process.env.TG_BOT_TOKEN })
+       body: JSON.stringify({
+         githubPat: process.env.GITHUB_PAT || undefined,
+         botToken: process.env.TG_BOT_TOKEN || undefined
+       })
      }).then(r => r.json());
      console.log(JSON.stringify(res, null, 2));
    })();
    '
    ```
-3. Present `claimUrl` (`https://t.me/<bot>?start=claim_...`) and `triggerSecret` to the user:
-   - Once the user clicks `claimUrl` and taps **Start** in Telegram, they are permanently bound as the sole owner and `/setup` opens automatically to bind `GITHUB_PAT` and auto-scan their GitHub repositories!
-   - If the user didn't even share `TG_BOT_TOKEN` with you, simply give them their `https://action-cron-hub.<subdomain>.workers.dev` URL so they can paste `TG_BOT_TOKEN` in the browser themselves.
+3. If `GITHUB_PAT` was provided, you can immediately auto-discover the user's workflows via `GET <WORKER_URL>/api/discover` (`Authorization: Bearer <triggerSecret>`) and batch-import them in 1 request via `POST <WORKER_URL>/api/jobs/batch` (`{ "jobs": [...] }`)!
+4. Give the user:
+   - Their Web Console auto-login URL: `https://action-cron-hub.<subdomain>.workers.dev/#key=<triggerSecret>`
+   - *(If `botToken` was provided)* Their 1-tap Telegram owner claim link `claimUrl` (`https://t.me/<bot>?start=claim_...`).
 
-#### Path B — Full CLI Secret Provisioning (User provided `TG_BOT_TOKEN` + `TG_CHAT_ID` + optional `GITHUB_PAT`)
-1. Generate random `TG_WEBHOOK_SECRET` and `TRIGGER_SECRET` using Node `crypto.randomBytes(24).toString("hex")`.
-2. Upload secrets non-interactively via stdin pipe (`printf '%s' "$VALUE" | npx wrangler secret put <SECRET_NAME>`) for:
-   - `TG_BOT_TOKEN`
-   - `TG_CHAT_ID`
-   - `TG_WEBHOOK_SECRET`
-   - `TRIGGER_SECRET`
-   - `GITHUB_PAT` *(if provided)*
-3. Deploy the Worker and register the Telegram Webhook + command menu:
-   ```bash
-   npm run deploy
-   TG_BOT_TOKEN="..." TG_WEBHOOK_SECRET="..." WORKER_URL="https://action-cron-hub.<subdomain>.workers.dev" npm run register-webhook
-   ```
-4. Verify `GET <WORKER_URL>/health` returns `{"ok":true,"service":"action-cron-hub"}`.
-
-### Step 5: Adding or Updating Scheduled Jobs
+### Step 5: Everyday Job Management
 Jobs can be configured in any of three ways:
 1. **Telegram Wizard**: User sends `/setup` -> clicks `2️⃣ 自动扫描仓库纳管` to import repos in 2 taps.
 2. **Natural Language**: User sends plain text in Telegram (e.g. `把 owner/repo 的 daily.yml 加进来每天早上 8 点半跑`) or `POST /api/ai/plan` + `/api/ai/apply` with `Authorization: Bearer <TRIGGER_SECRET>`.
