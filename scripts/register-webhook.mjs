@@ -23,14 +23,14 @@ const tgBase = `https://api.telegram.org/bot${botToken}`;
 
 const commands = [
   { command: "panel", description: "🎛️ 打开可视化按钮总控面板（查日志/单跑/开关）" },
+  { command: "setup", description: "🧭 一站式配置向导（绑PAT/自动扫库纳管/设时区）" },
+  { command: "ai", description: "🤖 AI 自然语言改配置（也可直接发文字消息）" },
   { command: "digest", description: "📊 立即拉取全部仓库最新结果生成 N合1 战报" },
   { command: "explore", description: "🌟 浏览精选高星 Check-in Actions 推荐库" },
-  { command: "status", description: "📈 查看所有定时任务状态总览" },
   { command: "run", description: "⚡ 手动触发任务：/run <任务ID|all> [k=v]" },
   { command: "logs", description: "📜 查看最近一次运行日志：/logs <任务ID> [行数]" },
-  { command: "add", description: "➕ 动态纳管新任务：/add <id> <名> <库> <yml>" },
-  { command: "keepalive", description: "🛡️ 巡检并唤醒 60 天无提交休眠工作流" },
-  { command: "help", description: "🤖 查看完整命令说明" },
+  { command: "export", description: "📤 导出全部任务 JSON 备份配置" },
+  { command: "help", description: "🤖 查看三模式配置与完整指令集" },
 ];
 
 const setWebhookResp = await fetch(`${tgBase}/setWebhook`, {

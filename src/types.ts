@@ -113,16 +113,71 @@ export interface RuntimeSecrets {
   TG_CHAT_ID?: string;
   TG_WEBHOOK_SECRET?: string;
   TRIGGER_SECRET?: string;
+  AI_API_KEY?: string;
+  AI_BASE_URL?: string;
+  AI_MODEL?: string;
 }
 
-export type AppEnv = Omit<
-  Env,
-  "DEFAULT_TIMEZONE" | "LOG_TAIL_LINES" | "PAT_EXPIRES_AT"
-> & {
+export type AppEnv = Pick<Env, "STATE_KV"> & {
   DEFAULT_TIMEZONE?: string;
   LOG_TAIL_LINES?: string;
   PAT_EXPIRES_AT?: string;
 } & RuntimeSecrets;
+
+export interface StoredEncryptedSecret {
+  iv: string;
+  cipher: string;
+}
+
+export interface DynamicHubSettings {
+  encryptedGithubPat?: StoredEncryptedSecret;
+  githubLogin?: string;
+  defaultTimezone?: string;
+  patExpiresAt?: string;
+  aiBaseUrl?: string;
+  aiModel?: string;
+  encryptedAiApiKey?: StoredEncryptedSecret;
+}
+
+export type WizardStepKind =
+  | "awaiting_pat"
+  | "awaiting_expiry"
+  | "awaiting_ai_key"
+  | "awaiting_import_json"
+  | "awaiting_custom_cron";
+
+export interface DiscoveredWorkflowCandidate {
+  repo: string;
+  repoPrivate: boolean;
+  workflowName: string;
+  workflowFile: string;
+  defaultBranch: string;
+  alreadyManaged: boolean;
+}
+
+export interface WizardSessionState {
+  step?: WizardStepKind;
+  expiresAtMs?: number;
+  aiProviderPreset?: { name: string; baseUrl: string; model: string };
+  scanCandidates?: DiscoveredWorkflowCandidate[];
+  selectedCandidate?: DiscoveredWorkflowCandidate;
+  pendingAiPlan?: AiConfigPlan;
+}
+
+export type AiConfigAction =
+  | { type: "upsert_job"; job: JobConfig }
+  | { type: "update_cron"; jobId: string; jobName: string; oldCron: string; newCron: string }
+  | { type: "pause_job"; jobId: string; jobName: string }
+  | { type: "resume_job"; jobId: string; jobName: string }
+  | { type: "remove_job"; jobId: string; jobName: string };
+
+export interface AiConfigPlan {
+  engine: "llm" | "builtin-nlp";
+  summary: string;
+  actions: AiConfigAction[];
+  adviceHtml?: string;
+  createdAtMs: number;
+}
 
 export interface GitHubWorkflowRun {
   id: number;

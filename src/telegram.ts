@@ -1,8 +1,20 @@
+import { applyAiConfigPlan, planConfigFromNaturalLanguage } from "./ai-config";
 import { CATALOG_CATEGORIES, RECOMMENDED_ACTIONS } from "./catalog";
-import { loadHubConfig, loadHubState, saveHubState } from "./config";
+import {
+  DYNAMIC_JOBS_KV_KEY,
+  loadHubConfig,
+  loadHubState,
+  normalizeAndValidateConfig,
+  saveHubState,
+} from "./config";
 import { formatLocalDateTime } from "./cron";
 import { verifySecretToken } from "./crypto";
-import { fetchRunLogTail, getLatestWorkflowRun } from "./github";
+import {
+  discoverUserWorkflows,
+  fetchRunLogTail,
+  getLatestWorkflowRun,
+  verifyGitHubPat,
+} from "./github";
 import { removeManagedJob, upsertManagedJob } from "./job-store";
 import {
   generateLiveDigestHtml,
@@ -10,8 +22,17 @@ import {
   syncActiveBatchesNow,
   triggerManualBatch,
 } from "./scheduler";
+import {
+  encryptSecretValue,
+  loadDynamicSettings,
+  loadWizardSession,
+  resolveEffectiveEnv,
+  saveDynamicSettings,
+  saveWizardSession,
+} from "./settings";
 import type {
   ActiveBatch,
+  AiConfigPlan,
   AppEnv,
   HubConfig,
   JobConfig,
@@ -24,6 +45,29 @@ import type {
 
 const TELEGRAM_MAX_CHUNK_CHARS = 3800;
 
+const AI_PROVIDER_PRESETS: Record<string, { name: string; baseUrl: string; model: string }> = {
+  deepseek: {
+    name: "DeepSeek",
+    baseUrl: "https://api.deepseek.com/v1",
+    model: "deepseek-chat",
+  },
+  gemini: {
+    name: "Google Gemini",
+    baseUrl: "https://generativelanguage.googleapis.com/v1beta/openai",
+    model: "gemini-2.5-flash",
+  },
+  openai: {
+    name: "OpenAI",
+    baseUrl: "https://api.openai.com/v1",
+    model: "gpt-4o-mini",
+  },
+  siliconflow: {
+    name: "SiliconFlow (硅基流动)",
+    baseUrl: "https://api.siliconflow.cn/v1",
+    model: "deepseek-ai/DeepSeek-V3",
+  },
+};
+
 export function escapeHtml(input: string): string {
   return input
     .replace(/&/g, "&amp;")
@@ -32,10 +76,6 @@ export function escapeHtml(input: string): string {
     .replace(/"/g, "&quot;");
 }
 
-/**
- * Truncates raw text BEFORE HTML escaping so `<pre>...</pre>` never exceeds Telegram's
- * 4096-char limit even when log lines contain many `<`, `>`, or `&` characters.
- */
 export function buildSafePreBlock(rawText: string, maxEscapedChars = 2800): string {
   let sliceLen = Math.min(rawText.length, maxEscapedChars);
   let escaped = escapeHtml(rawText.slice(-sliceLen));
@@ -59,10 +99,6 @@ export function formatDurationSeconds(seconds?: number): string {
   return secs > 0 ? `${mins}m ${String(secs).padStart(2, "0")}s` : `${mins}m`;
 }
 
-/**
- * Splits large HTML reports at top-level `\n\n` or `\n• ` item boundaries so `<pre>`
- * and `<a>` tags are never severed mid-element.
- */
 export function splitHtmlSafely(html: string, maxLen = TELEGRAM_MAX_CHUNK_CHARS): string[] {
   if (html.length <= maxLen) {
     return [html];
@@ -148,6 +184,27 @@ export async function sendTelegramHtml(
   return allOk;
 }
 
+async function deleteTelegramMessage(
+  env: AppEnv,
+  chatId: string,
+  messageId: number,
+): Promise<void> {
+  if (!env.TG_BOT_TOKEN) return;
+  try {
+    const resp = await fetch(
+      `https://api.telegram.org/bot${env.TG_BOT_TOKEN}/deleteMessage`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ chat_id: chatId, message_id: messageId }),
+      },
+    );
+    await resp.body?.cancel();
+  } catch {
+    // Ignore if bot lacks delete permission in group chats
+  }
+}
+
 async function editOrSendTelegramPanel(params: {
   env: AppEnv;
   chatId: string;
@@ -181,7 +238,6 @@ async function editOrSendTelegramPanel(params: {
     }
 
     const errText = await editResp.text();
-    // Telegram returns 400 "message is not modified" when clicking Refresh with unchanged state
     if (errText.includes("message is not modified")) {
       return;
     }
@@ -252,11 +308,118 @@ function buildHomeKeyboard(
       ],
       [
         { text: "⏸️ 暂停 / 恢复", callback_data: "menu:toggle" },
-        { text: "🛡️ 60天保活巡检", callback_data: "act:keepalive" },
+        { text: "🧭 配置向导 / 扫库", callback_data: "wiz:home" },
       ],
-      [{ text: "🌟 推荐 Check-in Actions 精选库", callback_data: "rec:cat:all" }],
+      [
+        { text: "🌟 推荐签到库", callback_data: "rec:cat:all" },
+        { text: "🤖 AI 一句话配置", callback_data: "wiz:ai_intro" },
+      ],
       ...buildWebConsoleRow(workerOrigin, triggerSecret),
     ],
+  };
+}
+
+async function renderSetupWizardHome(
+  env: AppEnv,
+): Promise<{ html: string; markup: TelegramInlineKeyboardMarkup }> {
+  const [config, dyn] = await Promise.all([loadHubConfig(env), loadDynamicSettings(env)]);
+  const hasPat = Boolean(env.GITHUB_PAT);
+  const patStatus = hasPat
+    ? `✅ 已连接${dyn.githubLogin ? ` (@${escapeHtml(dyn.githubLogin)})` : ""}`
+    : "❌ 未绑定（点击下方按钮一步绑定）";
+  const tz = config.timezone || env.DEFAULT_TIMEZONE || "Asia/Shanghai";
+  const expiry = env.PAT_EXPIRES_AT?.trim() || "未设置";
+  const aiStatus = env.AI_API_KEY
+    ? `✅ 大模型增强 (${escapeHtml(env.AI_MODEL || "LLM")})`
+    : "⚡ 内置零配置自然语言引擎（可绑 Key 增强）";
+
+  const html = [
+    `🧭 <b>Telegram 一站式配置与接入向导</b>`,
+    `无需敲命令行或改代码，在这里即可完成全部初始化与日常配置：`,
+    "",
+    `• 🔑 <b>GitHub PAT</b>：${patStatus}`,
+    `• 🌍 <b>默认时区</b>：<code>${escapeHtml(tz)}</code>`,
+    `• ⏰ <b>PAT 到期预警</b>：<code>${escapeHtml(expiry)}</code>`,
+    `• 🤖 <b>AI 配置模式</b>：${aiStatus}`,
+    `• 📦 <b>当前纳管任务</b>：<b>${config.jobs.length}</b> 项`,
+    "",
+    `👇 <i>推荐新手按「1.绑定 PAT → 2.自动扫描仓库一键勾选」两步完成配置：</i>`,
+  ].join("\n");
+
+  return {
+    html,
+    markup: {
+      inline_keyboard: [
+        [
+          { text: "1️⃣ 绑定/更换 GitHub PAT", callback_data: "wiz:set_pat" },
+          { text: "2️⃣ 自动扫描仓库纳管", callback_data: "wiz:scan" },
+        ],
+        [
+          { text: "🤖 配置 AI 大模型 Key", callback_data: "wiz:ai_menu" },
+          { text: "🌍 切换默认时区", callback_data: "wiz:tz_menu" },
+        ],
+        [
+          { text: "⏰ 设置 PAT 到期提醒", callback_data: "wiz:set_expiry" },
+          { text: "🛡️ 60天保活巡检", callback_data: "act:keepalive" },
+        ],
+        [
+          { text: "📤 导出 JSON 备份", callback_data: "wiz:export" },
+          { text: "📥 粘贴 JSON 导入", callback_data: "wiz:import" },
+        ],
+        [{ text: "⬅️ 返回控制中心", callback_data: "panel:home" }],
+      ],
+    },
+  };
+}
+
+function renderAiPlanCard(plan: AiConfigPlan): {
+  html: string;
+  markup: TelegramInlineKeyboardMarkup;
+} {
+  const engineBadge = plan.engine === "llm" ? "🧠 LLM 规划" : "⚡ 内置智能解析";
+  const lines = [
+    `🤖 <b>AI 配置助手 · ${engineBadge}</b>`,
+    `📌 <b>识别结果</b>：${escapeHtml(plan.summary)}`,
+  ];
+
+  if (plan.actions.length > 0) {
+    lines.push("", `📝 <b>待确认变更（共 ${plan.actions.length} 项）：</b>`);
+    for (const act of plan.actions) {
+      if (act.type === "upsert_job") {
+        lines.push(
+          `• ➕ 纳管 <b>${escapeHtml(act.job.name)}</b> [<code>${escapeHtml(act.job.id)}</code>]\n   └ <code>${escapeHtml(act.job.repo)}</code> · <code>${escapeHtml(act.job.workflow)}</code> · <code>${escapeHtml(act.job.cron)}</code>`,
+        );
+      } else if (act.type === "update_cron") {
+        lines.push(
+          `• ⏱ 改时 <b>${escapeHtml(act.jobName)}</b>：<code>${escapeHtml(act.oldCron)}</code> → <code>${escapeHtml(act.newCron)}</code>`,
+        );
+      } else if (act.type === "pause_job") {
+        lines.push(`• ⏸️ 暂停定时：<b>${escapeHtml(act.jobName)}</b>`);
+      } else if (act.type === "resume_job") {
+        lines.push(`• ▶️ 恢复定时：<b>${escapeHtml(act.jobName)}</b>`);
+      } else if (act.type === "remove_job") {
+        lines.push(`• 🗑️ 移除任务：<b>${escapeHtml(act.jobName)}</b>`);
+      }
+    }
+  }
+
+  if (plan.adviceHtml) {
+    lines.push("", plan.adviceHtml);
+  }
+
+  const keyboard: TelegramInlineKeyboardButton[][] =
+    plan.actions.length > 0
+      ? [
+          [
+            { text: "✅ 确认应用变更", callback_data: "ai:apply" },
+            { text: "❌ 放弃修改", callback_data: "ai:cancel" },
+          ],
+        ]
+      : [[{ text: "🎛️ 返回控制中心", callback_data: "panel:home" }]];
+
+  return {
+    html: lines.join("\n"),
+    markup: { inline_keyboard: keyboard },
   };
 }
 
@@ -321,15 +484,21 @@ async function renderHomeDashboardHtml(
     );
   }
 
+  const patTip = !env.GITHUB_PAT
+    ? `\n⚠️ <b>尚未绑定 GitHub PAT</b>：请点击下方「🧭 配置向导 / 扫库」一步完成初始化！`
+    : "";
+
   const lines = [
     `🎛️ <b>action-cron-hub 控制中心</b>`,
     `🕒 <code>${formatLocalDateTime(nowMs, defaultTz)} (${escapeHtml(defaultTz)})</code>`,
     `📈 正常 <b>${okCount}</b>  |  ⏳ 运行 <b>${runningCount}</b>  |  ⏸️ 暂停 <b>${pausedCount}</b>  |  ❌ 异常 <b>${failCount}</b>`,
+    patTip,
+    ...(itemLines.length > 0
+      ? ["", ...itemLines]
+      : ["", "ℹ️ 暂无托管任务，点下方「🧭 配置向导 / 扫库」自动导入你的仓库！"]),
     "",
-    ...(itemLines.length > 0 ? itemLines : ["ℹ️ 暂无托管任务，点击下方「推荐库」或使用 /add 添加。"]),
-    "",
-    `💡 <i>直接点击下方按钮即可查日志、单跑任务、看汇总早报或逛签到库：</i>`,
-  ];
+    `💬 <i>提示：直接发送自然语言（如「把小米改到早上9点」）即可唤起 AI 改配置！</i>`,
+  ].filter((l) => l !== "");
 
   return { html: lines.join("\n"), config };
 }
@@ -352,7 +521,7 @@ function buildPatExpiryBanner(patExpiresAt: string | undefined, nowMs: number): 
 
   const daysLeft = Math.ceil((expiryMs - nowMs) / 86_400_000);
   if (daysLeft < 0) {
-    return `\n🚨 <b>GitHub PAT 已过期 ${Math.abs(daysLeft)} 天（${escapeHtml(trimmed)}），请立即更新 GITHUB_PAT！</b>`;
+    return `\n🚨 <b>GitHub PAT 已过期 ${Math.abs(daysLeft)} 天（${escapeHtml(trimmed)}），请发送 /setup 更换！</b>`;
   }
   if (daysLeft <= 14) {
     return `\n⏰ <b>提醒：GitHub PAT 将在 ${daysLeft} 天后（${escapeHtml(trimmed)}）到期，请提前续期。</b>`;
@@ -478,7 +647,7 @@ async function renderJobLogCard(params: {
   };
 
   if (!params.env.GITHUB_PAT) {
-    return { html: `❌ 未配置 <code>GITHUB_PAT</code> Secret。`, markup };
+    return { html: `❌ 未配置 <code>GITHUB_PAT</code>，请发送 /setup 一步绑定。`, markup };
   }
 
   const latestRun = await getLatestWorkflowRun({
@@ -550,7 +719,7 @@ function renderCatalogCategoryView(
         `${it.icon} <b>${escapeHtml(it.name)}</b> (<code>${escapeHtml(it.stars)}</code>)\n   └ ${escapeHtml(it.description.slice(0, 52))}...`,
     ),
     "",
-    `👇 <i>点击上方分类切换，或点击具体项目查看配置教程与一键接入命令：</i>`,
+    `👇 <i>点击分类或具体项目查看教程，Fork 后可在「🧭 配置向导 → 自动扫描仓库」里一键勾选接入：</i>`,
   ];
 
   return {
@@ -573,7 +742,6 @@ function renderCatalogItemDetail(
 ): { html: string; markup: TelegramInlineKeyboardMarkup } {
   const item = RECOMMENDED_ACTIONS.find((a) => a.id === itemId) ?? RECOMMENDED_ACTIONS[0]!;
   const secretsText = item.secretsNeeded.map((s) => `<code>${escapeHtml(s)}</code>`).join(", ");
-  const addCmdExample = `/add ${item.suggestedId} ${item.name.split("（")[0]!.replace(/\s+/g, "")} 你的用户名/${item.upstreamRepo.split("/")[1]} ${item.suggestedWorkflow} ${item.suggestedCron}`;
 
   const lines = [
     `${item.icon} <b>${escapeHtml(item.name)}</b> · <code>${escapeHtml(item.stars)}</code>`,
@@ -584,8 +752,7 @@ function renderCatalogItemDetail(
     `📝 <b>功能简介</b>：${escapeHtml(item.description)}`,
     `💡 <b>接入指南</b>：${escapeHtml(item.setupTip)}`,
     "",
-    `⚡ <b>Fork 后发一条指令即可纳管（或打开网页端一键导入）：</b>`,
-    `<code>${escapeHtml(addCmdExample)}</code>`,
+    `⚡ <b>免打字接入法</b>：点下方去 GitHub Fork 并填好 Secret 后，点「🔍 扫描我的仓库一键接入」即可自动识别导入！`,
   ];
 
   if (item.starterYaml) {
@@ -596,7 +763,8 @@ function renderCatalogItemDetail(
     html: lines.join("\n"),
     markup: {
       inline_keyboard: [
-        [{ text: "🔗 在 GitHub 打开上游仓库（去 Fork）", url: item.repoUrl }],
+        [{ text: "🔗 1. 打开 GitHub 上游仓库（去 Fork）", url: item.repoUrl }],
+        [{ text: "🔍 2. 扫描我的 GitHub 仓库一键接入", callback_data: "wiz:scan" }],
         ...buildWebConsoleRow(workerOrigin, triggerSecret),
         [
           { text: "⬅️ 返回精选列表", callback_data: `rec:cat:${item.category}` },
@@ -634,6 +802,472 @@ export async function processTelegramCallback(
     return;
   }
 
+  // ===== WIZARD & ONBOARDING FLOWS (`wiz:*`) =====
+  if (data === "wiz:home") {
+    await answerCallbackToast(env, cb.id);
+    const wiz = await renderSetupWizardHome(env);
+    await editOrSendTelegramPanel({
+      env,
+      chatId,
+      messageId,
+      html: wiz.html,
+      replyMarkup: wiz.markup,
+    });
+    return;
+  }
+
+  if (data === "wiz:ai_intro") {
+    await answerCallbackToast(env, cb.id);
+    await editOrSendTelegramPanel({
+      env,
+      chatId,
+      messageId,
+      html: [
+        `🤖 <b>AI 自然语言配置助手</b>`,
+        `无需记任何命令格式，<b>直接在聊天框打字发给我</b>，我会自动生成变更预览供你确认！`,
+        "",
+        `✨ <b>试试直接发送这些话：</b>`,
+        `• <code>把小米商城改到每天早上 9 点 15</code>`,
+        `• <code>暂停海底捞和滴滴</code>`,
+        `• <code>把 XLHsy/v2ex-checkin 的 checkin.yml 加进来每晚 10 点跑，名字叫 V2EX</code>`,
+        `• <code>我想配一个夸克网盘签到怎么弄？</code>`,
+      ].join("\n"),
+      replyMarkup: {
+        inline_keyboard: [
+          [
+            { text: "🔑 绑定大模型 Key 增强推理", callback_data: "wiz:ai_menu" },
+            { text: "⬅️ 返回控制中心", callback_data: "panel:home" },
+          ],
+        ],
+      },
+    });
+    return;
+  }
+
+  if (data === "wiz:set_pat") {
+    await answerCallbackToast(env, cb.id);
+    const session = await loadWizardSession(env);
+    session.step = "awaiting_pat";
+    session.expiresAtMs = nowMs + 10 * 60_000;
+    await saveWizardSession(env, session);
+
+    await editOrSendTelegramPanel({
+      env,
+      chatId,
+      messageId,
+      html: [
+        `🔑 <b>第 1 步：绑定 GitHub Fine-grained PAT</b>`,
+        "",
+        `1. 点击下方按钮打开 GitHub 创建页面；`,
+        `2. <b>Repository access</b> 选 <code>All repositories</code>（或勾选需要调度的仓库）；`,
+        `3. <b>Repository permissions</b> 仅需把 <b>Actions</b> 设为 <code>Read and write</code>；`,
+        `4. 生成后，<b>直接把 <code>github_pat_...</code> 粘贴发到本聊天框</b>！`,
+        "",
+        `🛡️ <i>安全保护：我收到后会立即用 AES-256-GCM 加密存入 KV，并<b>自动撤回销毁你发出的明文消息</b>，聊天记录零残留。</i>`,
+      ].join("\n"),
+      replyMarkup: {
+        inline_keyboard: [
+          [
+            {
+              text: "🔗 打开 GitHub 创建 Fine-grained PAT",
+              url: "https://github.com/settings/personal-access-tokens/new",
+            },
+          ],
+          [{ text: "❌ 取消返回", callback_data: "wiz:cancel" }],
+        ],
+      },
+    });
+    return;
+  }
+
+  if (data === "wiz:scan") {
+    if (!env.GITHUB_PAT) {
+      await answerCallbackToast(env, cb.id, "请先完成第 1 步：绑定 GitHub PAT", true);
+      return;
+    }
+    await answerCallbackToast(env, cb.id, "🔍 正在扫描你 GitHub 账号下的工作流...");
+    const managedKeys = new Set(config.jobs.map((j) => `${j.repo}#${j.workflow}`));
+    const candidates = await discoverUserWorkflows({
+      pat: env.GITHUB_PAT,
+      managedKeys,
+      maxRepos: 12,
+    });
+
+    const session = await loadWizardSession(env);
+    session.scanCandidates = candidates;
+    await saveWizardSession(env, session);
+
+    const unmanaged = candidates.filter((c) => !c.alreadyManaged);
+    const buttons: TelegramInlineKeyboardButton[] = candidates.slice(0, 12).map((c, idx) => {
+      const repoShort = c.repo.split("/")[1] || c.repo;
+      return {
+        text: `${c.alreadyManaged ? "✅" : "➕"} ${repoShort} (${c.workflowFile})`,
+        callback_data: `wiz:pick:${idx}`,
+      };
+    });
+
+    await editOrSendTelegramPanel({
+      env,
+      chatId,
+      messageId,
+      html: [
+        `🔍 <b>GitHub 仓库自动扫描结果</b>`,
+        `共在你最近活跃的仓库中发现 <b>${candidates.length}</b> 个 Actions 工作流（其中 <b>${unmanaged.length}</b> 个尚未纳管）：`,
+        "",
+        candidates.length > 0
+          ? `👇 点击带 <code>➕</code> 的仓库即可一键选择时间并接入管家：`
+          : `ℹ️ 未扫描到包含 <code>.github/workflows/*.yml</code> 的仓库，请确认 PAT 已授权对应仓库。`,
+      ].join("\n"),
+      replyMarkup: {
+        inline_keyboard: [
+          ...chunkButtons(buttons, 1),
+          [
+            { text: "🔄 重新扫描", callback_data: "wiz:scan" },
+            { text: "⬅️ 返回配置向导", callback_data: "wiz:home" },
+          ],
+        ],
+      },
+    });
+    return;
+  }
+
+  if (data.startsWith("wiz:pick:")) {
+    const idx = Number(data.slice(9));
+    const session = await loadWizardSession(env);
+    const cand = session.scanCandidates?.[idx];
+    if (!cand) {
+      await answerCallbackToast(env, cb.id, "扫描缓存已过期，请点击重新扫描", true);
+      return;
+    }
+    session.selectedCandidate = cand;
+    await saveWizardSession(env, session);
+    await answerCallbackToast(env, cb.id);
+
+    await editOrSendTelegramPanel({
+      env,
+      chatId,
+      messageId,
+      html: [
+        `⏰ <b>第 2 步：选择每日定时运行时间</b>`,
+        `📦 仓库：<code>${escapeHtml(cand.repo)}</code> ${cand.repoPrivate ? "🔒" : "🌐"}`,
+        `📄 工作流：<code>${escapeHtml(cand.workflowFile)}</code> (${escapeHtml(cand.workflowName)})`,
+        "",
+        `请点击下方常用时间（<code>${escapeHtml(defaultTz)}</code>），一键完成纳管：`,
+      ].join("\n"),
+      replyMarkup: {
+        inline_keyboard: [
+          [
+            { text: "🌅 每天 07:30", callback_data: "wiz:addcron:30 7 * * *" },
+            { text: "☀️ 每天 08:30 (推荐)", callback_data: "wiz:addcron:30 8 * * *" },
+          ],
+          [
+            { text: "🕙 每天 10:00", callback_data: "wiz:addcron:0 10 * * *" },
+            { text: "🕛 每天 12:30", callback_data: "wiz:addcron:30 12 * * *" },
+          ],
+          [
+            { text: "🌙 每晚 22:00", callback_data: "wiz:addcron:0 22 * * *" },
+            { text: "✏️ 手动输入时间", callback_data: "wiz:custom_cron" },
+          ],
+          [{ text: "⬅️ 返回扫描列表", callback_data: "wiz:scan" }],
+        ],
+      },
+    });
+    return;
+  }
+
+  if (data === "wiz:custom_cron") {
+    const session = await loadWizardSession(env);
+    session.step = "awaiting_custom_cron";
+    session.expiresAtMs = nowMs + 10 * 60_000;
+    await saveWizardSession(env, session);
+    await answerCallbackToast(env, cb.id);
+    await editOrSendTelegramPanel({
+      env,
+      chatId,
+      messageId,
+      html: `✏️ 请直接回复你想要的时间（支持自然语言如 <code>每天早上8点45</code> 或标准 Cron 如 <code>45 8 * * *</code>）：`,
+      replyMarkup: {
+        inline_keyboard: [[{ text: "❌ 取消", callback_data: "wiz:scan" }]],
+      },
+    });
+    return;
+  }
+
+  if (data.startsWith("wiz:addcron:")) {
+    const cron = data.slice(12);
+    const session = await loadWizardSession(env);
+    const cand = session.selectedCandidate;
+    if (!cand) {
+      await answerCallbackToast(env, cb.id, "请重新选择仓库", true);
+      return;
+    }
+
+    const repoBase = cand.repo.split("/")[1] || "job";
+    const id =
+      repoBase
+        .toLowerCase()
+        .replace(/-(?:daily-)?checkin$/i, "")
+        .replace(/[^a-z0-9-]+/g, "-")
+        .replace(/^-+|-+$/g, "")
+        .slice(0, 20) || "job";
+
+    const displayName =
+      cand.workflowName && !cand.workflowName.endsWith(".yml")
+        ? cand.workflowName
+        : repoBase;
+
+    await upsertManagedJob(env, {
+      id,
+      name: displayName,
+      repo: cand.repo,
+      workflow: cand.workflowFile,
+      ref: cand.defaultBranch || "main",
+      cron,
+      keepAlive: true,
+      maxRetries: 1,
+    });
+
+    await answerCallbackToast(env, cb.id, `✅ 已成功纳管 ${displayName}！`);
+    await editOrSendTelegramPanel({
+      env,
+      chatId,
+      messageId,
+      html: [
+        `🎉 <b>纳管成功！</b>`,
+        `• 名称：<b>${escapeHtml(displayName)}</b> (<code>${escapeHtml(id)}</code>)`,
+        `• 仓库：<code>${escapeHtml(cand.repo)}</code>`,
+        `• 定时：<code>${escapeHtml(cron)}</code> (${escapeHtml(defaultTz)})`,
+        "",
+        `管家将在到点时准时触发它，并在跑完后汇入每日早报！`,
+      ].join("\n"),
+      replyMarkup: {
+        inline_keyboard: [
+          [
+            { text: "⚡ 立即试跑一次", callback_data: `run:${id}` },
+            { text: "➕ 继续添加其他仓库", callback_data: "wiz:scan" },
+          ],
+          [{ text: "🎛️ 打开控制中心", callback_data: "panel:home" }],
+        ],
+      },
+    });
+    return;
+  }
+
+  if (data === "wiz:ai_menu") {
+    await answerCallbackToast(env, cb.id);
+    await editOrSendTelegramPanel({
+      env,
+      chatId,
+      messageId,
+      html: [
+        `🤖 <b>选择 AI 大模型服务商（可选增强）</b>`,
+        `本管家已内置免费的中文自然语言解析器；如果你希望解锁更自由的复杂多步配置推理，可选择服务商并发送 API Key（自动 AES-256-GCM 加密并撤回消息）：`,
+      ].join("\n"),
+      replyMarkup: {
+        inline_keyboard: [
+          [
+            { text: "🐋 DeepSeek", callback_data: "wiz:aiprov:deepseek" },
+            { text: "✨ Google Gemini", callback_data: "wiz:aiprov:gemini" },
+          ],
+          [
+            { text: "🟢 OpenAI", callback_data: "wiz:aiprov:openai" },
+            { text: "⚡ SiliconFlow", callback_data: "wiz:aiprov:siliconflow" },
+          ],
+          [{ text: "⬅️ 返回配置向导", callback_data: "wiz:home" }],
+        ],
+      },
+    });
+    return;
+  }
+
+  if (data.startsWith("wiz:aiprov:")) {
+    const key = data.slice(11);
+    const preset = AI_PROVIDER_PRESETS[key] ?? AI_PROVIDER_PRESETS.deepseek!;
+    const session = await loadWizardSession(env);
+    session.step = "awaiting_ai_key";
+    session.aiProviderPreset = preset;
+    session.expiresAtMs = nowMs + 10 * 60_000;
+    await saveWizardSession(env, session);
+    await answerCallbackToast(env, cb.id);
+
+    await editOrSendTelegramPanel({
+      env,
+      chatId,
+      messageId,
+      html: [
+        `🔑 <b>绑定 ${escapeHtml(preset.name)} API Key</b>`,
+        `默认接口：<code>${escapeHtml(preset.baseUrl)}</code>`,
+        `默认模型：<code>${escapeHtml(preset.model)}</code>`,
+        "",
+        `请直接将 API Key 粘贴发送到聊天框（收到后将自动加密保存并立即撤回你的消息）：`,
+      ].join("\n"),
+      replyMarkup: {
+        inline_keyboard: [[{ text: "❌ 取消", callback_data: "wiz:cancel" }]],
+      },
+    });
+    return;
+  }
+
+  if (data === "wiz:tz_menu") {
+    await answerCallbackToast(env, cb.id);
+    await editOrSendTelegramPanel({
+      env,
+      chatId,
+      messageId,
+      html: `🌍 <b>选择默认时区</b>\n所有未单独指定时区的 Cron 任务都会按该时区准点触发：`,
+      replyMarkup: {
+        inline_keyboard: [
+          [
+            { text: "🇨🇳 Asia/Shanghai (北京)", callback_data: "wiz:settz:Asia/Shanghai" },
+            { text: "🇯🇵 Asia/Tokyo (东京)", callback_data: "wiz:settz:Asia/Tokyo" },
+          ],
+          [
+            { text: "🌐 UTC (世界标准时)", callback_data: "wiz:settz:UTC" },
+            { text: "🇺🇸 America/Los_Angeles", callback_data: "wiz:settz:America/Los_Angeles" },
+          ],
+          [{ text: "⬅️ 返回配置向导", callback_data: "wiz:home" }],
+        ],
+      },
+    });
+    return;
+  }
+
+  if (data.startsWith("wiz:settz:")) {
+    const nextTz = data.slice(10);
+    const dyn = await loadDynamicSettings(env);
+    dyn.defaultTimezone = nextTz;
+    await saveDynamicSettings(env, dyn);
+
+    const updatedCfg = normalizeAndValidateConfig(
+      { ...config, timezone: nextTz },
+      nextTz,
+    );
+    await env.STATE_KV.put(DYNAMIC_JOBS_KV_KEY, JSON.stringify(updatedCfg, null, 2));
+
+    await answerCallbackToast(env, cb.id, `🌍 默认时区已切换为 ${nextTz}`);
+    const wiz = await renderSetupWizardHome({ ...env, DEFAULT_TIMEZONE: nextTz });
+    await editOrSendTelegramPanel({
+      env,
+      chatId,
+      messageId,
+      html: wiz.html,
+      replyMarkup: wiz.markup,
+    });
+    return;
+  }
+
+  if (data === "wiz:set_expiry") {
+    const session = await loadWizardSession(env);
+    session.step = "awaiting_expiry";
+    session.expiresAtMs = nowMs + 10 * 60_000;
+    await saveWizardSession(env, session);
+    await answerCallbackToast(env, cb.id);
+    await editOrSendTelegramPanel({
+      env,
+      chatId,
+      messageId,
+      html: `⏰ <b>设置 GitHub PAT 到期提醒日期</b>\n请直接回复日期（格式 <code>YYYY-MM-DD</code>，例如 <code>2027-03-01</code>；回复 <code>clear</code> 关闭提醒）。到期前 14 天起早报底部会自动预警！`,
+      replyMarkup: {
+        inline_keyboard: [[{ text: "❌ 取消", callback_data: "wiz:cancel" }]],
+      },
+    });
+    return;
+  }
+
+  if (data === "wiz:export") {
+    await answerCallbackToast(env, cb.id, "📤 已生成配置 JSON");
+    const jsonStr = JSON.stringify(config, null, 2);
+    await editOrSendTelegramPanel({
+      env,
+      chatId,
+      messageId,
+      html: [
+        `📤 <b>当前完整任务配置备份（JSON）</b>`,
+        `可复制保存备份，或修改后通过「📥 粘贴 JSON 导入」一键恢复：`,
+        buildSafePreBlock(jsonStr, 3000),
+      ].join("\n"),
+      replyMarkup: {
+        inline_keyboard: [[{ text: "⬅️ 返回配置向导", callback_data: "wiz:home" }]],
+      },
+    });
+    return;
+  }
+
+  if (data === "wiz:import") {
+    const session = await loadWizardSession(env);
+    session.step = "awaiting_import_json";
+    session.expiresAtMs = nowMs + 10 * 60_000;
+    await saveWizardSession(env, session);
+    await answerCallbackToast(env, cb.id);
+    await editOrSendTelegramPanel({
+      env,
+      chatId,
+      messageId,
+      html: `📥 <b>手动导入 JSON 配置</b>\n请直接粘贴完整的 <code>jobs.config.json</code> 内容发送到聊天框，管家会自动校验 Cron 与仓库格式并实时生效：`,
+      replyMarkup: {
+        inline_keyboard: [[{ text: "❌ 取消", callback_data: "wiz:cancel" }]],
+      },
+    });
+    return;
+  }
+
+  if (data === "wiz:cancel") {
+    const session = await loadWizardSession(env);
+    session.step = undefined;
+    await saveWizardSession(env, session);
+    await answerCallbackToast(env, cb.id, "已取消");
+    const wiz = await renderSetupWizardHome(env);
+    await editOrSendTelegramPanel({
+      env,
+      chatId,
+      messageId,
+      html: wiz.html,
+      replyMarkup: wiz.markup,
+    });
+    return;
+  }
+
+  // ===== AI PLAN CONFIRMATION (`ai:*`) =====
+  if (data === "ai:apply") {
+    const session = await loadWizardSession(env);
+    const plan = session.pendingAiPlan;
+    if (!plan || plan.actions.length === 0) {
+      await answerCallbackToast(env, cb.id, "没有待应用的变更方案", true);
+      return;
+    }
+    const applied = await applyAiConfigPlan(env, plan);
+    session.pendingAiPlan = undefined;
+    await saveWizardSession(env, session);
+    await answerCallbackToast(env, cb.id, `✅ 已应用 ${applied.appliedCount} 项配置变更！`);
+
+    const home = await renderHomeDashboardHtml(env, nowMs);
+    await editOrSendTelegramPanel({
+      env,
+      chatId,
+      messageId,
+      html: `✅ <b>AI 配置已生效（共更新 ${applied.appliedCount} 项）</b>\n\n${home.html}`,
+      replyMarkup: buildHomeKeyboard(workerOrigin, env.TRIGGER_SECRET),
+    });
+    return;
+  }
+
+  if (data === "ai:cancel") {
+    const session = await loadWizardSession(env);
+    session.pendingAiPlan = undefined;
+    await saveWizardSession(env, session);
+    await answerCallbackToast(env, cb.id, "已放弃本次变更");
+    const home = await renderHomeDashboardHtml(env, nowMs);
+    await editOrSendTelegramPanel({
+      env,
+      chatId,
+      messageId,
+      html: home.html,
+      replyMarkup: buildHomeKeyboard(workerOrigin, env.TRIGGER_SECRET),
+    });
+    return;
+  }
+
+  // ===== STANDARD DASHBOARD ACTIONS =====
   if (data === "panel:sync") {
     const syncRes = await syncActiveBatchesNow(env, nowMs);
     await answerCallbackToast(
@@ -914,6 +1548,158 @@ export async function processTelegramCallback(
   await answerCallbackToast(env, cb.id);
 }
 
+async function handleConversationalInput(params: {
+  text: string;
+  messageId: number;
+  chatId: string;
+  env: AppEnv;
+  workerOrigin?: string;
+}): Promise<void> {
+  const { text, messageId, chatId, env } = params;
+  const session = await loadWizardSession(env);
+
+  // 1. Wizard Step: Binding GitHub PAT (auto-deletes secret message!)
+  if (session.step === "awaiting_pat") {
+    await deleteTelegramMessage(env, chatId, messageId);
+    const candidatePat = text.trim();
+    const check = await verifyGitHubPat(candidatePat);
+    if (!check.ok) {
+      await sendTelegramHtml(
+        env,
+        `❌ <b>GitHub PAT 验证失败</b>（${escapeHtml(check.error || "无效 Token")}）。\n你的原消息已被安全销毁，请核对权限（需勾选 Actions: Read and write）后重新发送：`,
+        chatId,
+        { inline_keyboard: [[{ text: "❌ 退出绑定", callback_data: "wiz:cancel" }]] },
+      );
+      return;
+    }
+
+    const dyn = await loadDynamicSettings(env);
+    dyn.encryptedGithubPat = await encryptSecretValue(env, candidatePat);
+    dyn.githubLogin = check.login;
+    await saveDynamicSettings(env, dyn);
+
+    session.step = undefined;
+    await saveWizardSession(env, session);
+
+    await sendTelegramHtml(
+      env,
+      `✅ <b>GitHub PAT 验证并加密保存成功！</b>\n已连接账号：<code>@${escapeHtml(check.login || "github")}</code>（刚才包含密钥的聊天消息已自动销毁）。\n\n下一步可以直接自动扫描你账号下的仓库一键勾选纳管：`,
+      chatId,
+      {
+        inline_keyboard: [
+          [
+            { text: "🔍 立即扫描我的 GitHub 仓库", callback_data: "wiz:scan" },
+            { text: "🧭 返回向导", callback_data: "wiz:home" },
+          ],
+        ],
+      },
+    );
+    return;
+  }
+
+  // 2. Wizard Step: Binding AI API Key (auto-deletes secret message!)
+  if (session.step === "awaiting_ai_key") {
+    await deleteTelegramMessage(env, chatId, messageId);
+    const apiKey = text.trim();
+    const preset = session.aiProviderPreset ?? AI_PROVIDER_PRESETS.deepseek!;
+    const dyn = await loadDynamicSettings(env);
+    dyn.encryptedAiApiKey = await encryptSecretValue(env, apiKey);
+    dyn.aiBaseUrl = preset.baseUrl;
+    dyn.aiModel = preset.model;
+    await saveDynamicSettings(env, dyn);
+
+    session.step = undefined;
+    await saveWizardSession(env, session);
+
+    await sendTelegramHtml(
+      env,
+      `✅ <b>已绑定 ${escapeHtml(preset.name)} (${escapeHtml(preset.model)})！</b>\n密钥已 AES-256-GCM 加密存储且原消息已自动销毁。现在你可以直接发任意自然语言让我帮你编排定时任务了！`,
+      chatId,
+      { inline_keyboard: [[{ text: "🎛️ 打开控制中心", callback_data: "panel:home" }]] },
+    );
+    return;
+  }
+
+  // 3. Wizard Step: Setting PAT Expiry Date
+  if (session.step === "awaiting_expiry") {
+    const val = text.trim();
+    const dyn = await loadDynamicSettings(env);
+    if (val.toLowerCase() === "clear") {
+      dyn.patExpiresAt = "";
+    } else if (!/^\d{4}-\d{2}-\d{2}$/.test(val) || !Number.isFinite(Date.parse(val))) {
+      await sendTelegramHtml(
+        env,
+        `⚠️ 日期格式不正确，请输入 <code>YYYY-MM-DD</code>（如 <code>2027-03-01</code>）：`,
+        chatId,
+      );
+      return;
+    } else {
+      dyn.patExpiresAt = val;
+    }
+    await saveDynamicSettings(env, dyn);
+    session.step = undefined;
+    await saveWizardSession(env, session);
+
+    await sendTelegramHtml(
+      env,
+      `✅ PAT 到期预警已更新为：<code>${escapeHtml(dyn.patExpiresAt || "已关闭")}</code>`,
+      chatId,
+      { inline_keyboard: [[{ text: "🧭 返回配置向导", callback_data: "wiz:home" }]] },
+    );
+    return;
+  }
+
+  // 4. Wizard Step: Importing JSON Config
+  if (session.step === "awaiting_import_json") {
+    try {
+      const parsed = JSON.parse(text.trim()) as HubConfig;
+      const validated = normalizeAndValidateConfig(
+        parsed,
+        env.DEFAULT_TIMEZONE || "Asia/Shanghai",
+      );
+      await env.STATE_KV.put(DYNAMIC_JOBS_KV_KEY, JSON.stringify(validated, null, 2));
+      session.step = undefined;
+      await saveWizardSession(env, session);
+
+      await sendTelegramHtml(
+        env,
+        `✅ <b>配置导入成功！</b>当前共纳管 <b>${validated.jobs.length}</b> 个任务。`,
+        chatId,
+        { inline_keyboard: [[{ text: "🎛️ 查看控制中心", callback_data: "panel:home" }]] },
+      );
+    } catch (err) {
+      await sendTelegramHtml(
+        env,
+        `❌ JSON 校验失败：<code>${escapeHtml(err instanceof Error ? err.message : String(err))}</code>`,
+        chatId,
+        { inline_keyboard: [[{ text: "❌ 取消导入", callback_data: "wiz:cancel" }]] },
+      );
+    }
+    return;
+  }
+
+  // 5. Wizard Step: Custom Cron for Scanned Repo
+  if (session.step === "awaiting_custom_cron" && session.selectedCandidate) {
+    const plan = await planConfigFromNaturalLanguage(
+      `把 ${session.selectedCandidate.repo} 的 ${session.selectedCandidate.workflowFile} 加进来 ${text}`,
+      env,
+    );
+    session.step = undefined;
+    session.pendingAiPlan = plan;
+    await saveWizardSession(env, session);
+    const card = renderAiPlanCard(plan);
+    await sendTelegramHtml(env, card.html, chatId, card.markup);
+    return;
+  }
+
+  // 6. Default Free-Text Message -> AI Natural-Language Configuration Assistant!
+  const plan = await planConfigFromNaturalLanguage(text, env);
+  session.pendingAiPlan = plan;
+  await saveWizardSession(env, session);
+  const card = renderAiPlanCard(plan);
+  await sendTelegramHtml(env, card.html, chatId, card.markup);
+}
+
 export async function processTelegramCommand(
   commandText: string,
   chatId: string,
@@ -929,7 +1715,19 @@ export async function processTelegramCommand(
   const config = await loadHubConfig(env);
   const defaultTz = config.timezone || env.DEFAULT_TIMEZONE || "Asia/Shanghai";
 
+  if (cmd === "/setup") {
+    const wiz = await renderSetupWizardHome(env);
+    await sendTelegramHtml(env, wiz.html, chatId, wiz.markup);
+    return;
+  }
+
   if (cmd === "/start" || cmd === "/panel" || cmd === "/menu" || cmd === "/status") {
+    // Auto-guide brand-new users to `/setup` if GITHUB_PAT is not configured yet!
+    if (!env.GITHUB_PAT) {
+      const wiz = await renderSetupWizardHome(env);
+      await sendTelegramHtml(env, wiz.html, chatId, wiz.markup);
+      return;
+    }
     const home = await renderHomeDashboardHtml(env, nowMs);
     await sendTelegramHtml(
       env,
@@ -940,20 +1738,51 @@ export async function processTelegramCommand(
     return;
   }
 
+  if (cmd === "/ai") {
+    const prompt = args.join(" ").trim();
+    if (!prompt) {
+      await sendTelegramHtml(
+        env,
+        `🤖 <b>AI 一句话配置</b>\n直接发自然语言给我（无需加 /ai 也可以！），例如：\n• <code>把小米商城改到每天早上 9 点 15</code>\n• <code>暂停海底捞</code>`,
+        chatId,
+      );
+      return;
+    }
+    const plan = await planConfigFromNaturalLanguage(prompt, env);
+    const session = await loadWizardSession(env);
+    session.pendingAiPlan = plan;
+    await saveWizardSession(env, session);
+    const card = renderAiPlanCard(plan);
+    await sendTelegramHtml(env, card.html, chatId, card.markup);
+    return;
+  }
+
+  if (cmd === "/export") {
+    await sendTelegramHtml(
+      env,
+      `📤 <b>当前任务配置 JSON</b>\n${buildSafePreBlock(JSON.stringify(config, null, 2), 3200)}`,
+      chatId,
+    );
+    return;
+  }
+
   if (cmd === "/help") {
     const jobIds = config.jobs.map((j) => `<code>${escapeHtml(j.id)}</code>`).join(", ");
     const helpHtml = [
-      `🤖 <b>action-cron-hub 交互控制台指令集</b>`,
+      `🤖 <b>action-cron-hub 三模式配置与控制指令</b>`,
       "",
-      `• /panel 或 /status — 呼出可视化按钮总控面板`,
+      `<b>1️⃣ TG 引导式配置</b>`,
+      `• /setup — 打开一步步接入向导（绑 PAT、自动扫库勾选纳管、设时区）`,
+      `• /panel — 打开可视化按钮总控面板`,
+      "",
+      `<b>2️⃣ AI 自然语言配置</b>`,
+      `• 直接打字发需求（或 <code>/ai ...</code>）— 如「把小米改到早9点」「暂停海底捞」`,
+      "",
+      `<b>3️⃣ 手动精准控制</b>`,
       `• /digest — 立即拉取全部仓库最新结果生成 N 合 1 战报`,
-      `• /explore — 浏览精选高星 Check-in Actions 推荐库`,
-      `• /run <code>&lt;id|all&gt; [k=v]</code> — 手动触发任务（支持传参）`,
-      `• /logs <code>&lt;id&gt; [行数]</code> — 查看指定任务末尾干净日志`,
-      `• /pause <code>&lt;id&gt;</code> &amp; /resume <code>&lt;id&gt;</code> — 暂停或恢复任务`,
-      `• /add <code>&lt;id&gt; &lt;名称&gt; &lt;owner/repo&gt; &lt;wf.yml&gt; [cron]</code> — 动态新增任务`,
-      `• /remove <code>&lt;id&gt;</code> — 移除动态托管任务`,
-      `• /keepalive — 立即巡检并唤醒 60 天休眠工作流`,
+      `• /explore — 浏览精选 Check-in Actions 推荐库`,
+      `• /run <code>&lt;id|all&gt; [k=v]</code> · /logs <code>&lt;id&gt;</code> · /pause · /resume`,
+      `• /add · /remove · /export（JSON 备份导出） · /keepalive`,
       "",
       `📦 当前已托管（${config.jobs.length}）：${jobIds || "暂无"}`,
     ].join("\n");
@@ -1170,7 +1999,7 @@ export async function processTelegramCommand(
 
   if (cmd === "/keepalive") {
     if (!env.GITHUB_PAT) {
-      await sendTelegramHtml(env, `❌ 未配置 <code>GITHUB_PAT</code> Secret。`, chatId);
+      await sendTelegramHtml(env, `❌ 未配置 <code>GITHUB_PAT</code>，请发送 /setup 绑定。`, chatId);
       return;
     }
     const sweep = await runKeepAliveSweep(env, config, nowMs);
@@ -1185,18 +2014,18 @@ export async function processTelegramCommand(
 
   await sendTelegramHtml(
     env,
-    `🤔 未知命令 <code>${escapeHtml(cmd)}</code>，发送 /panel 打开按钮面板或 /help 查看指令。`,
+    `🤔 未知命令 <code>${escapeHtml(cmd)}</code>，发送 /panel 打开按钮面板、/setup 打开配置向导，或直接发自然语言改配置！`,
     chatId,
   );
 }
 
 export async function handleTelegramWebhook(
   request: Request,
-  env: AppEnv,
+  rawEnv: AppEnv,
   ctx: ExecutionContext,
 ): Promise<Response> {
   const headerSecret = request.headers.get("X-Telegram-Bot-Api-Secret-Token");
-  const authorized = await verifySecretToken(headerSecret, env.TG_WEBHOOK_SECRET);
+  const authorized = await verifySecretToken(headerSecret, rawEnv.TG_WEBHOOK_SECRET);
   if (!authorized) {
     return Response.json({ error: "Unauthorized" }, { status: 401 });
   }
@@ -1204,35 +2033,35 @@ export async function handleTelegramWebhook(
   const workerOrigin = new URL(request.url).origin;
   const update = (await request.json()) as TelegramUpdate;
 
-  // 1. Handle Inline Keyboard Button Callback Queries
   if (update.callback_query) {
     const cb = update.callback_query;
     const cbChatId = cb.message?.chat ? String(cb.message.chat.id) : "";
-    if (!env.TG_CHAT_ID || cbChatId !== String(env.TG_CHAT_ID).trim()) {
+    if (!rawEnv.TG_CHAT_ID || cbChatId !== String(rawEnv.TG_CHAT_ID).trim()) {
       return Response.json({ ok: true });
     }
 
     ctx.waitUntil(
-      processTelegramCallback(cb, env, workerOrigin).catch((err: unknown) => {
-        console.error(
-          JSON.stringify({
-            event: "telegram_callback_error",
-            error: err instanceof Error ? err.message : String(err),
-          }),
-        );
-      }),
+      resolveEffectiveEnv(rawEnv)
+        .then((env) => processTelegramCallback(cb, env, workerOrigin))
+        .catch((err: unknown) => {
+          console.error(
+            JSON.stringify({
+              event: "telegram_callback_error",
+              error: err instanceof Error ? err.message : String(err),
+            }),
+          );
+        }),
     );
     return Response.json({ ok: true });
   }
 
-  // 2. Handle Slash Commands & Messages
   const message = update.message;
   if (!message?.text || !message.chat) {
     return Response.json({ ok: true });
   }
 
   const incomingChatId = String(message.chat.id);
-  if (!env.TG_CHAT_ID || incomingChatId !== String(env.TG_CHAT_ID).trim()) {
+  if (!rawEnv.TG_CHAT_ID || incomingChatId !== String(rawEnv.TG_CHAT_ID).trim()) {
     console.warn(
       JSON.stringify({
         event: "telegram_unauthorized_chat",
@@ -1242,21 +2071,28 @@ export async function handleTelegramWebhook(
     return Response.json({ ok: true });
   }
 
-  if (!message.text.trim().startsWith("/")) {
-    return Response.json({ ok: true });
-  }
-
+  const trimmedText = message.text.trim();
   ctx.waitUntil(
-    processTelegramCommand(message.text, incomingChatId, env, workerOrigin).catch(
-      (err: unknown) => {
+    resolveEffectiveEnv(rawEnv)
+      .then((env) =>
+        trimmedText.startsWith("/")
+          ? processTelegramCommand(trimmedText, incomingChatId, env, workerOrigin)
+          : handleConversationalInput({
+              text: trimmedText,
+              messageId: message.message_id,
+              chatId: incomingChatId,
+              env,
+              workerOrigin,
+            }),
+      )
+      .catch((err: unknown) => {
         console.error(
           JSON.stringify({
-            event: "telegram_command_error",
+            event: "telegram_message_error",
             error: err instanceof Error ? err.message : String(err),
           }),
         );
-      },
-    ),
+      }),
   );
 
   return Response.json({ ok: true });

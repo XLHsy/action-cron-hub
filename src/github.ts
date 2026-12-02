@@ -1,4 +1,5 @@
 import type {
+  DiscoveredWorkflowCandidate,
   GitHubWorkflowInfo,
   GitHubWorkflowJob,
   GitHubWorkflowRun,
@@ -449,4 +450,83 @@ export async function ensureWorkflowActive(params: {
     previousState: info.state,
     reEnabled: enableResp.status === 204,
   };
+}
+
+export async function verifyGitHubPat(
+  pat: string,
+): Promise<{ ok: boolean; login?: string; error?: string }> {
+  const resp = await fetch(`${GITHUB_API_BASE}/user`, {
+    headers: buildGitHubHeaders(pat),
+  });
+  if (resp.ok) {
+    const user = (await resp.json()) as { login?: string };
+    return { ok: true, login: user.login || "github-user" };
+  }
+  await resp.body?.cancel();
+  // Fine-grained PATs without Account profile read still succeed on /user/repos
+  const repoProbe = await fetch(`${GITHUB_API_BASE}/user/repos?per_page=1`, {
+    headers: buildGitHubHeaders(pat),
+  });
+  if (repoProbe.ok) {
+    const repos = (await repoProbe.json()) as Array<{ owner?: { login?: string } }>;
+    return { ok: true, login: repos[0]?.owner?.login || "fine-grained-pat" };
+  }
+  const detail = await readBoundedError(repoProbe, 120);
+  return { ok: false, error: `HTTP ${repoProbe.status} ${detail}`.trim() };
+}
+
+/**
+ * Scans the authenticated user's most recently updated repositories for GitHub Actions
+ * workflows so new users can import repositories in 1 tap inside Telegram!
+ */
+export async function discoverUserWorkflows(params: {
+  pat: string;
+  managedKeys: Set<string>;
+  maxRepos?: number;
+}): Promise<DiscoveredWorkflowCandidate[]> {
+  const maxRepos = Math.min(Math.max(params.maxRepos ?? 12, 1), 18);
+  const reposUrl = `${GITHUB_API_BASE}/user/repos?per_page=${maxRepos}&sort=updated&affiliation=owner`;
+  const reposResp = await fetch(reposUrl, {
+    headers: buildGitHubHeaders(params.pat),
+  });
+  if (!reposResp.ok) {
+    await reposResp.body?.cancel();
+    return [];
+  }
+
+  const repos = (await reposResp.json()) as Array<{
+    full_name: string;
+    private: boolean;
+    default_branch?: string;
+  }>;
+
+  const candidates: DiscoveredWorkflowCandidate[] = [];
+  for (const r of repos) {
+    const wfUrl = `${GITHUB_API_BASE}/repos/${r.full_name}/actions/workflows?per_page=10`;
+    const wfResp = await fetch(wfUrl, {
+      headers: buildGitHubHeaders(params.pat),
+    });
+    if (!wfResp.ok) {
+      await wfResp.body?.cancel();
+      continue;
+    }
+    const wfData = (await wfResp.json()) as { workflows?: GitHubWorkflowInfo[] };
+    for (const wf of wfData.workflows ?? []) {
+      if (!wf.path.startsWith(".github/workflows/")) continue;
+      const wfFile = wf.path.replace(".github/workflows/", "");
+      if (!wfFile.endsWith(".yml") && !wfFile.endsWith(".yaml")) continue;
+
+      const key = `${r.full_name}#${wfFile}`;
+      candidates.push({
+        repo: r.full_name,
+        repoPrivate: r.private,
+        workflowName: wf.name || wfFile,
+        workflowFile: wfFile,
+        defaultBranch: r.default_branch || "main",
+        alreadyManaged: params.managedKeys.has(key),
+      });
+    }
+  }
+
+  return candidates;
 }

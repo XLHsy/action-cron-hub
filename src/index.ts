@@ -1,7 +1,8 @@
+import { applyAiConfigPlan, planConfigFromNaturalLanguage } from "./ai-config";
 import { CATALOG_CATEGORIES, RECOMMENDED_ACTIONS } from "./catalog";
 import { loadHubConfig, loadHubState, saveHubState } from "./config";
 import { verifySecretToken } from "./crypto";
-import { fetchRunLogTail, getLatestWorkflowRun } from "./github";
+import { discoverUserWorkflows, fetchRunLogTail, getLatestWorkflowRun } from "./github";
 import { removeManagedJob, upsertManagedJob } from "./job-store";
 import {
   generateLiveDigestHtml,
@@ -10,8 +11,9 @@ import {
   syncActiveBatchesNow,
   triggerManualBatch,
 } from "./scheduler";
+import { resolveEffectiveEnv } from "./settings";
 import { handleTelegramWebhook, sendTelegramHtml } from "./telegram";
-import type { AppEnv, JobConfig } from "./types";
+import type { AiConfigPlan, AppEnv, JobConfig } from "./types";
 import { renderWebAppHtml } from "./ui";
 
 async function checkBearerAuth(request: Request, env: AppEnv): Promise<boolean> {
@@ -40,7 +42,7 @@ export default {
         return Response.json({
           ok: true,
           service: "action-cron-hub",
-          version: "1.1.0",
+          version: "1.2.0",
         });
       }
 
@@ -62,30 +64,61 @@ export default {
           return Response.json({ error: "Unauthorized" }, { status: 401 });
         }
 
+        const effectiveEnv = await resolveEffectiveEnv(env);
+
         if (request.method === "GET" && url.pathname === "/api/dashboard") {
           if (url.searchParams.get("sync") === "1") {
-            await syncActiveBatchesNow(env);
+            await syncActiveBatchesNow(effectiveEnv);
           }
           const [config, state] = await Promise.all([
-            loadHubConfig(env),
-            loadHubState(env),
+            loadHubConfig(effectiveEnv),
+            loadHubState(effectiveEnv),
           ]);
           return Response.json({ ok: true, config, state });
+        }
+
+        if (request.method === "GET" && url.pathname === "/api/discover") {
+          if (!effectiveEnv.GITHUB_PAT) {
+            return Response.json({ error: "尚未绑定 GITHUB_PAT" }, { status: 400 });
+          }
+          const config = await loadHubConfig(effectiveEnv);
+          const managedKeys = new Set(config.jobs.map((j) => `${j.repo}#${j.workflow}`));
+          const candidates = await discoverUserWorkflows({
+            pat: effectiveEnv.GITHUB_PAT,
+            managedKeys,
+            maxRepos: 15,
+          });
+          return Response.json({ ok: true, candidates });
+        }
+
+        if (request.method === "POST" && url.pathname === "/api/ai/plan") {
+          const body = (await request.json()) as { prompt?: string };
+          const plan = await planConfigFromNaturalLanguage(
+            body.prompt?.trim() || "",
+            effectiveEnv,
+          );
+          return Response.json({ ok: true, plan });
+        }
+
+        if (request.method === "POST" && url.pathname === "/api/ai/apply") {
+          const body = (await request.json()) as { plan: AiConfigPlan };
+          const applied = await applyAiConfigPlan(effectiveEnv, body.plan);
+          return Response.json({ ok: true, ...applied });
         }
 
         if (request.method === "GET" && url.pathname === "/api/logs") {
           const jobId = url.searchParams.get("jobId")?.trim() || "";
           const lines = Math.min(Math.max(Number(url.searchParams.get("lines") || 25), 5), 60);
-          const config = await loadHubConfig(env);
+          const config = await loadHubConfig(effectiveEnv);
           const job = config.jobs.find((j) => j.id === jobId);
           if (!job) {
             return Response.json({ error: `Job "${jobId}" not found` }, { status: 404 });
           }
-          if (!env.GITHUB_PAT) {
+          if (!effectiveEnv.GITHUB_PAT) {
             return Response.json({ error: "Missing GITHUB_PAT secret" }, { status: 500 });
           }
           const run = await getLatestWorkflowRun({
-            pat: env.GITHUB_PAT,
+            pat: effectiveEnv.GITHUB_PAT,
             repo: job.repo,
             workflow: job.workflow,
           });
@@ -93,7 +126,7 @@ export default {
             return Response.json({ ok: true, runId: null, log: "" });
           }
           const log = await fetchRunLogTail({
-            pat: env.GITHUB_PAT,
+            pat: effectiveEnv.GITHUB_PAT,
             repo: job.repo,
             runId: run.id,
             maxLines: lines,
@@ -115,7 +148,7 @@ export default {
               ? ((await request.json()) as { jobId?: string; inputs?: Record<string, string> })
               : {};
 
-          const config = await loadHubConfig(env);
+          const config = await loadHubConfig(effectiveEnv);
           const targets = body.jobId
             ? config.jobs.filter((j) => j.id === body.jobId)
             : config.jobs.filter((j) => j.enabled !== false);
@@ -125,7 +158,7 @@ export default {
           }
 
           const res = await triggerManualBatch({
-            env,
+            env: effectiveEnv,
             jobs: targets,
             source: "http",
             extraInputs: body.inputs,
@@ -136,12 +169,12 @@ export default {
         if (request.method === "POST" && url.pathname === "/api/toggle") {
           const body = (await request.json()) as { jobId?: string };
           const targetId = body.jobId?.trim() || "";
-          const config = await loadHubConfig(env);
+          const config = await loadHubConfig(effectiveEnv);
           if (!config.jobs.some((j) => j.id === targetId)) {
             return Response.json({ error: "Job not found" }, { status: 404 });
           }
 
-          const state = await loadHubState(env);
+          const state = await loadHubState(effectiveEnv);
           const set = new Set(state.pausedJobs);
           let paused = false;
           if (set.has(targetId)) {
@@ -152,14 +185,14 @@ export default {
             paused = true;
           }
           state.pausedJobs = Array.from(set);
-          await saveHubState(env, state);
+          await saveHubState(effectiveEnv, state);
           return Response.json({ ok: true, jobId: targetId, paused });
         }
 
         if (request.method === "POST" && url.pathname === "/api/jobs") {
           const job = (await request.json()) as JobConfig;
           try {
-            const nextConfig = await upsertManagedJob(env, job);
+            const nextConfig = await upsertManagedJob(effectiveEnv, job);
             return Response.json({ ok: true, config: nextConfig });
           } catch (err) {
             return Response.json(
@@ -171,7 +204,7 @@ export default {
 
         if (request.method === "DELETE" && url.pathname === "/api/jobs") {
           const jobId = url.searchParams.get("jobId")?.trim() || "";
-          const res = await removeManagedJob(env, jobId);
+          const res = await removeManagedJob(effectiveEnv, jobId);
           if (!res.removed) {
             return Response.json({ error: "Job not found" }, { status: 404 });
           }
@@ -183,16 +216,20 @@ export default {
             request.headers.get("Content-Type")?.includes("application/json")
               ? ((await request.json()) as { sendToTelegram?: boolean; force?: boolean })
               : {};
-          const html = await generateLiveDigestHtml(env, Date.now(), Boolean(body.force));
+          const html = await generateLiveDigestHtml(
+            effectiveEnv,
+            Date.now(),
+            Boolean(body.force),
+          );
           if (body.sendToTelegram) {
-            await sendTelegramHtml(env, html);
+            await sendTelegramHtml(effectiveEnv, html);
           }
           return Response.json({ ok: true, html });
         }
 
         if (request.method === "POST" && url.pathname === "/api/keepalive") {
-          const config = await loadHubConfig(env);
-          const sweep = await runKeepAliveSweep(env, config);
+          const config = await loadHubConfig(effectiveEnv);
+          const sweep = await runKeepAliveSweep(effectiveEnv, config);
           return Response.json({ ok: true, ...sweep });
         }
       }
@@ -217,15 +254,17 @@ export default {
     ctx: ExecutionContext,
   ): Promise<void> {
     ctx.waitUntil(
-      runScheduledTick(env, controller.scheduledTime).catch((error: unknown) => {
-        console.error(
-          JSON.stringify({
-            event: "unhandled_scheduled_error",
-            cron: controller.cron,
-            error: error instanceof Error ? error.message : String(error),
-          }),
-        );
-      }),
+      resolveEffectiveEnv(env)
+        .then((effectiveEnv) => runScheduledTick(effectiveEnv, controller.scheduledTime))
+        .catch((error: unknown) => {
+          console.error(
+            JSON.stringify({
+              event: "unhandled_scheduled_error",
+              cron: controller.cron,
+              error: error instanceof Error ? error.message : String(error),
+            }),
+          );
+        }),
     );
   },
 } satisfies ExportedHandler<AppEnv>;

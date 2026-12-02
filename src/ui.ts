@@ -186,6 +186,15 @@ export function renderWebAppHtml(): string {
           <div class="kpi"><div class="label">⏸️ 已暂停 / 异常</div><div class="val" style="color:var(--warn)" id="kpiOther">-</div></div>
         </div>
 
+        <div class="card" style="margin-bottom:16px;padding:12px 14px;background:rgba(56,189,248,.06);border-color:rgba(56,189,248,.25);">
+          <div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;">
+            <span style="font-size:13.5px;font-weight:700;">🤖 AI 自然语言配置：</span>
+            <input id="aiPromptInput" class="input" style="flex:1;min-width:240px;" placeholder="例如：把小米商城改到每天早上9点15 / 暂停海底捞 / 把 user/repo 的 daily.yml 加进来每晚10点跑" onkeydown="if(event.key==='Enter')submitAiPrompt()" />
+            <button class="btn primary sm" onclick="submitAiPrompt()">✨ AI 解析预览</button>
+            <button class="btn sm" onclick="scanReposModal()">🔍 自动扫描 GitHub 仓库</button>
+          </div>
+        </div>
+
         <div class="toolbar">
           <div style="display:flex;flex-wrap:wrap;gap:8px;">
             <button class="btn primary" onclick="openJobModal()">➕ 纳管新仓库</button>
@@ -502,6 +511,65 @@ export function renderWebAppHtml(): string {
         showToast("🛡️ 正在巡检全部仓库 60 天休眠状态...");
         const res = await apiFetch("/api/keepalive", { method: "POST" });
         showToast("🛡️ 已巡检 " + res.checkedCount + " 个工作流，唤醒 " + res.rescued.length + " 个");
+      } catch (e) { showToast("❌ " + e.message); }
+    }
+
+    let pendingWebAiPlan = null;
+    async function submitAiPrompt() {
+      const prompt = document.getElementById("aiPromptInput").value.trim();
+      if (!prompt) return showToast("请输入一句配置指令");
+      try {
+        showToast("🤖 AI 正在解析配置意图...");
+        const res = await apiFetch("/api/ai/plan", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ prompt }),
+        });
+        pendingWebAiPlan = res.plan;
+        const acts = (res.plan.actions || []).map(a => {
+          if (a.type === "upsert_job") return "➕ 纳管 <b>" + esc(a.job.name) + "</b> (" + esc(a.job.repo) + " · " + esc(a.job.cron) + ")";
+          if (a.type === "update_cron") return "⏱ 改时 <b>" + esc(a.jobName) + "</b>: <code>" + esc(a.oldCron) + "</code> → <code>" + esc(a.newCron) + "</code>";
+          return "• " + esc(a.type) + ": <b>" + esc(a.jobName || "") + "</b>";
+        }).join("<br/>");
+        const confirmBtn = (res.plan.actions || []).length > 0
+          ? '<div style="margin-top:14px;"><button class="btn primary" onclick="applyWebAiPlan()">✅ 确认应用变更</button></div>'
+          : '';
+        openTextModal(
+          "🤖 AI 配置方案预览",
+          "<b>识别结果：</b>" + esc(res.plan.summary) + "<br/><br/>" + (acts || res.plan.adviceHtml || "") + confirmBtn,
+          ""
+        );
+      } catch (e) { showToast("❌ " + e.message); }
+    }
+
+    async function applyWebAiPlan() {
+      if (!pendingWebAiPlan) return;
+      try {
+        await apiFetch("/api/ai/apply", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ plan: pendingWebAiPlan }),
+        });
+        closeModal("textModal");
+        document.getElementById("aiPromptInput").value = "";
+        showToast("✅ AI 配置已生效！");
+        loadDashboard(false);
+      } catch (e) { showToast("❌ " + e.message); }
+    }
+
+    async function scanReposModal() {
+      try {
+        showToast("🔍 正在扫描你 GitHub 账号下的工作流...");
+        const res = await apiFetch("/api/discover");
+        const list = (res.candidates || []).map(c => {
+          const shortName = c.repo.split("/")[1] || c.repo;
+          const btn = c.alreadyManaged
+            ? '<span class="badge ok">✅ 已纳管</span>'
+            : '<button class="btn sm primary" onclick="closeModal(\\'textModal\\');openJobModal({id:\\'' + esc(shortName.toLowerCase().replace(/[^a-z0-9-]+/g,'-').slice(0,20)) + '\\',name:\\'' + esc(c.workflowName || shortName) + '\\',repo:\\'' + esc(c.repo) + '\\',workflow:\\'' + esc(c.workflowFile) + '\\',cron:\\'30 8 * * *\\'})">➕ 一键接入</button>';
+          return '<div style="display:flex;justify-content:space-between;align-items:center;padding:8px 0;border-bottom:1px solid var(--border);">' +
+            '<div><b>' + esc(c.repo) + '</b> · <code>' + esc(c.workflowFile) + '</code></div>' + btn + '</div>';
+        }).join("");
+        openTextModal("🔍 自动发现的 GitHub Actions 仓库", list || "未发现可接入的 workflow 文件", "");
       } catch (e) { showToast("❌ " + e.message); }
     }
 
