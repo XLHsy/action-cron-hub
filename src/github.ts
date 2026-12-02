@@ -5,7 +5,7 @@ import type {
 } from "./types";
 
 const GITHUB_API_BASE = "https://api.github.com";
-const USER_AGENT = "action-cron-hub/1.0";
+const USER_AGENT = "action-cron-hub/1.1";
 const DEFAULT_MAX_LOG_BYTES = 65_536; // 64 KB sliding tail window to protect 128 MB Worker memory limit
 
 export function parseRepoSlug(repo: string): { owner: string; name: string } {
@@ -74,7 +74,6 @@ export async function readResponseTailText(
     return { text: decoded, truncated: false };
   }
 
-  // Drop potentially partial first line when slicing mid-stream
   const firstNewline = decoded.indexOf("\n");
   return {
     text: firstNewline >= 0 ? decoded.slice(firstNewline + 1) : decoded,
@@ -87,10 +86,61 @@ async function readBoundedError(response: Response, maxChars = 280): Promise<str
   return text.replace(/\s+/g, " ").trim().slice(0, maxChars);
 }
 
+const RUNNER_NOISE_PREFIXES = [
+  "[command]",
+  "##[command]",
+  "Current runner version:",
+  "Adding repository directory to the temporary git global config",
+  "Deleting the contents of '/home/runner/work/",
+  "(Use `node --trace-deprecation",
+  "Node.js 20 actions are deprecated",
+  "Collecting ",
+  "Downloading ",
+  "Installing collected packages:",
+  "Successfully installed ",
+  "Requirement already satisfied:",
+  "开始推送到:",
+  "使用代理：",
+  "Response status: OK",
+  'Response content: {"ok":true',
+  "未配置 TG_BOT_TOKEN 或 TG_CHAT_ID，跳过通知",
+];
+
+const DIGEST_BOILERPLATE_PREFIXES = [
+  "应用目录：",
+  "运行环境：",
+  "运行结束",
+  "FlowStart ",
+  "FlowCompleted ",
+  "Cookie完整，不需要Set Cookie",
+  "BiliBiliToolPro 开始运行",
+];
+
+function isRunnerNoiseLine(trimmed: string, forDigest: boolean): boolean {
+  if (!trimmed) return true;
+  for (const prefix of RUNNER_NOISE_PREFIXES) {
+    if (trimmed.startsWith(prefix)) return true;
+  }
+  // 40-char git commit SHA emitted by actions/checkout
+  if (/^[0-9a-f]{40}$/i.test(trimmed)) return true;
+  // pip / tqdm Unicode progress bars
+  if (/^[━█▏▎▍▌▋▊▉\s0-9./]+(?:MB|kB|B)\b/.test(trimmed)) return true;
+
+  if (forDigest) {
+    if (/^[=\-*_#]{3,}.*[=\-*_#]{3,}$/.test(trimmed)) return true;
+    if (/^[=\-*_#]{6,}$/.test(trimmed)) return true;
+    if (trimmed.includes("开源 by https://github.com/")) return true;
+    for (const bp of DIGEST_BOILERPLATE_PREFIXES) {
+      if (trimmed.startsWith(bp)) return true;
+    }
+  }
+  return false;
+}
+
 /**
  * Cleans raw GitHub Actions job logs:
- * - Strips leading UTC timestamps (`2026-12-02T00:31:12.1234567Z `) and ANSI color escapes
- * - Skips verbose `##[group] ... ##[endgroup]` runner setup/env blocks while preserving `##[error]`
+ * - Strips leading UTC timestamps (even when nested), ANSI codes, and Serilog `[HH:MM:SS INF]` tags
+ * - Skips verbose `##[group] ... ##[endgroup]`, checkout git noise, pip bars, and push webhook receipts
  * - Stops before `Post job cleanup.` teardown noise
  */
 export function extractCleanActionLog(
@@ -102,11 +152,13 @@ export function extractCleanActionLog(
   const lines = rawLog.replace(/\r\n/g, "\n").split("\n");
   const cleaned: string[] = [];
   let inGroup = false;
+  const forDigest = Boolean(options.forDigest);
 
   for (const rawLine of lines) {
-    const stripped = rawLine
+    let stripped = rawLine
       .replace(/^\uFEFF/, "")
-      .replace(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z\s?/, "")
+      // Strip one or two leading ISO-8601 UTC timestamps
+      .replace(/^(?:\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z\s*)+/, "")
       // eslint-disable-next-line no-control-regex
       .replace(/\x1b\[[0-9;]*[a-zA-Z]/g, "")
       .trimEnd();
@@ -127,16 +179,12 @@ export function extractCleanActionLog(
       continue;
     }
 
+    // Strip optional Serilog `[02:56:38 INF] ` prefix for cleaner readability
+    stripped = stripped.replace(/^\[\d{2}:\d{2}:\d{2}\s+(?:INF|INFO|DBG|WRN)\]\s*/, "");
     const trimmed = stripped.trim();
-    if (!trimmed) continue;
 
-    if (stripped.startsWith("##[command]")) continue;
-    if (trimmed.startsWith("Current runner version:")) continue;
-    if (trimmed === "未配置 TG_BOT_TOKEN 或 TG_CHAT_ID，跳过通知") continue;
-
-    if (options.forDigest) {
-      // Skip decorative divider lines in compact digest mode
-      if (/^[=\-*_]{8,}$/.test(trimmed)) continue;
+    if (isRunnerNoiseLine(trimmed, forDigest)) {
+      continue;
     }
 
     cleaned.push(stripped.replace(/^##\[error\]\s*/, "❌ "));
@@ -205,7 +253,6 @@ export async function findMatchingWorkflowRun(params: {
   dispatchedAtIso: string;
 }): Promise<GitHubWorkflowRun | null> {
   const { owner, name } = parseRepoSlug(params.repo);
-  // Allow 20 seconds clock skew before dispatch timestamp
   const sinceMs = Math.max(0, Date.parse(params.dispatchedAtIso) - 20_000);
   const sinceIso = new Date(sinceMs).toISOString().replace(/\.\d{3}Z$/, "Z");
 
@@ -290,11 +337,6 @@ export async function rerunFailedJobs(params: {
   return resp.status === 201;
 }
 
-/**
- * Downloads the tail of a workflow run's job log.
- * Uses `redirect: "manual"` on GitHub's `/logs` endpoint because GitHub returns a 302
- * to Azure Blob Storage SAS URLs, which reject requests carrying GitHub's `Authorization` header.
- */
 export async function fetchRunLogTail(params: {
   pat: string;
   repo: string;
@@ -320,7 +362,6 @@ export async function fetchRunLogTail(params: {
     return "";
   }
 
-  // Prefer failed job log when diagnosing failures; otherwise use latest job
   const targetJob =
     jobs.find((j) => j.conclusion === "failure" || j.conclusion === "timed_out") ??
     jobs[jobs.length - 1];
@@ -340,7 +381,6 @@ export async function fetchRunLogTail(params: {
   ) {
     const signedBlobUrl = redirectResp.headers.get("Location")!;
     await redirectResp.body?.cancel();
-    // Crucial: do NOT send GitHub `Authorization` header to Azure Blob SAS URL
     finalResp = await fetch(signedBlobUrl, {
       headers: { "User-Agent": USER_AGENT },
     });
@@ -361,10 +401,6 @@ export async function fetchRunLogTail(params: {
   });
 }
 
-/**
- * Checks whether a workflow was disabled due to GitHub's 60-day repository inactivity policy
- * and automatically re-enables it via `PUT .../enable`.
- */
 export async function ensureWorkflowActive(params: {
   pat: string;
   repo: string;

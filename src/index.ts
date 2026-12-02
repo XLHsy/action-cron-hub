@@ -1,55 +1,200 @@
-import { loadHubConfig } from "./config";
+import { CATALOG_CATEGORIES, RECOMMENDED_ACTIONS } from "./catalog";
+import { loadHubConfig, loadHubState, saveHubState } from "./config";
 import { verifySecretToken } from "./crypto";
-import { runScheduledTick, triggerManualBatch } from "./scheduler";
-import { handleTelegramWebhook } from "./telegram";
-import type { AppEnv } from "./types";
+import { fetchRunLogTail, getLatestWorkflowRun } from "./github";
+import { removeManagedJob, upsertManagedJob } from "./job-store";
+import {
+  generateLiveDigestHtml,
+  runKeepAliveSweep,
+  runScheduledTick,
+  syncActiveBatchesNow,
+  triggerManualBatch,
+} from "./scheduler";
+import { handleTelegramWebhook, sendTelegramHtml } from "./telegram";
+import type { AppEnv, JobConfig } from "./types";
+import { renderWebAppHtml } from "./ui";
+
+async function checkBearerAuth(request: Request, env: AppEnv): Promise<boolean> {
+  const authHeader = request.headers.get("Authorization") ?? "";
+  const token = authHeader.startsWith("Bearer ") ? authHeader.slice(7).trim() : "";
+  return verifySecretToken(token, env.TRIGGER_SECRET);
+}
 
 export default {
   async fetch(request: Request, env: AppEnv, ctx: ExecutionContext): Promise<Response> {
     const url = new URL(request.url);
 
     try {
+      // 1. Visual Web Console & Recommended Check-in Actions Hub
+      if (request.method === "GET" && (url.pathname === "/" || url.pathname === "/ui")) {
+        return new Response(renderWebAppHtml(), {
+          headers: {
+            "Content-Type": "text/html; charset=utf-8",
+            "Cache-Control": "no-store",
+            "X-Content-Type-Options": "nosniff",
+          },
+        });
+      }
+
       if (request.method === "GET" && url.pathname === "/health") {
         return Response.json({
           ok: true,
           service: "action-cron-hub",
-          version: "1.0.0",
+          version: "1.1.0",
         });
       }
 
+      if (request.method === "GET" && url.pathname === "/api/catalog") {
+        return Response.json({
+          categories: CATALOG_CATEGORIES,
+          items: RECOMMENDED_ACTIONS,
+        });
+      }
+
+      // 2. Telegram Bot Interactive Webhook (Commands + Inline Button Callbacks)
       if (request.method === "POST" && url.pathname === "/telegram/webhook") {
         return await handleTelegramWebhook(request, env, ctx);
       }
 
-      if (request.method === "POST" && url.pathname === "/api/trigger") {
-        const authHeader = request.headers.get("Authorization") ?? "";
-        const token = authHeader.startsWith("Bearer ") ? authHeader.slice(7).trim() : "";
-        const authorized = await verifySecretToken(token, env.TRIGGER_SECRET);
-        if (!authorized) {
+      // 3. Authenticated Management APIs (`/api/*`)
+      if (url.pathname.startsWith("/api/")) {
+        if (!(await checkBearerAuth(request, env))) {
           return Response.json({ error: "Unauthorized" }, { status: 401 });
         }
 
-        const body =
-          request.headers.get("Content-Type")?.includes("application/json")
-            ? ((await request.json()) as { jobId?: string; inputs?: Record<string, string> })
-            : {};
-
-        const config = await loadHubConfig(env);
-        const targets = body.jobId
-          ? config.jobs.filter((j) => j.id === body.jobId)
-          : config.jobs.filter((j) => j.enabled !== false);
-
-        if (targets.length === 0) {
-          return Response.json({ error: "No matching jobs found" }, { status: 404 });
+        if (request.method === "GET" && url.pathname === "/api/dashboard") {
+          if (url.searchParams.get("sync") === "1") {
+            await syncActiveBatchesNow(env);
+          }
+          const [config, state] = await Promise.all([
+            loadHubConfig(env),
+            loadHubState(env),
+          ]);
+          return Response.json({ ok: true, config, state });
         }
 
-        const res = await triggerManualBatch({
-          env,
-          jobs: targets,
-          source: "http",
-          extraInputs: body.inputs,
-        });
-        return Response.json(res, { status: res.ok ? 200 : 502 });
+        if (request.method === "GET" && url.pathname === "/api/logs") {
+          const jobId = url.searchParams.get("jobId")?.trim() || "";
+          const lines = Math.min(Math.max(Number(url.searchParams.get("lines") || 25), 5), 60);
+          const config = await loadHubConfig(env);
+          const job = config.jobs.find((j) => j.id === jobId);
+          if (!job) {
+            return Response.json({ error: `Job "${jobId}" not found` }, { status: 404 });
+          }
+          if (!env.GITHUB_PAT) {
+            return Response.json({ error: "Missing GITHUB_PAT secret" }, { status: 500 });
+          }
+          const run = await getLatestWorkflowRun({
+            pat: env.GITHUB_PAT,
+            repo: job.repo,
+            workflow: job.workflow,
+          });
+          if (!run) {
+            return Response.json({ ok: true, runId: null, log: "" });
+          }
+          const log = await fetchRunLogTail({
+            pat: env.GITHUB_PAT,
+            repo: job.repo,
+            runId: run.id,
+            maxLines: lines,
+            forDigest: false,
+          });
+          return Response.json({
+            ok: true,
+            runId: run.id,
+            htmlUrl: run.html_url,
+            status: run.status,
+            conclusion: run.conclusion,
+            log,
+          });
+        }
+
+        if (request.method === "POST" && url.pathname === "/api/trigger") {
+          const body =
+            request.headers.get("Content-Type")?.includes("application/json")
+              ? ((await request.json()) as { jobId?: string; inputs?: Record<string, string> })
+              : {};
+
+          const config = await loadHubConfig(env);
+          const targets = body.jobId
+            ? config.jobs.filter((j) => j.id === body.jobId)
+            : config.jobs.filter((j) => j.enabled !== false);
+
+          if (targets.length === 0) {
+            return Response.json({ error: "No matching jobs found" }, { status: 404 });
+          }
+
+          const res = await triggerManualBatch({
+            env,
+            jobs: targets,
+            source: "http",
+            extraInputs: body.inputs,
+          });
+          return Response.json(res, { status: res.ok ? 200 : 502 });
+        }
+
+        if (request.method === "POST" && url.pathname === "/api/toggle") {
+          const body = (await request.json()) as { jobId?: string };
+          const targetId = body.jobId?.trim() || "";
+          const config = await loadHubConfig(env);
+          if (!config.jobs.some((j) => j.id === targetId)) {
+            return Response.json({ error: "Job not found" }, { status: 404 });
+          }
+
+          const state = await loadHubState(env);
+          const set = new Set(state.pausedJobs);
+          let paused = false;
+          if (set.has(targetId)) {
+            set.delete(targetId);
+            paused = false;
+          } else {
+            set.add(targetId);
+            paused = true;
+          }
+          state.pausedJobs = Array.from(set);
+          await saveHubState(env, state);
+          return Response.json({ ok: true, jobId: targetId, paused });
+        }
+
+        if (request.method === "POST" && url.pathname === "/api/jobs") {
+          const job = (await request.json()) as JobConfig;
+          try {
+            const nextConfig = await upsertManagedJob(env, job);
+            return Response.json({ ok: true, config: nextConfig });
+          } catch (err) {
+            return Response.json(
+              { error: err instanceof Error ? err.message : String(err) },
+              { status: 400 },
+            );
+          }
+        }
+
+        if (request.method === "DELETE" && url.pathname === "/api/jobs") {
+          const jobId = url.searchParams.get("jobId")?.trim() || "";
+          const res = await removeManagedJob(env, jobId);
+          if (!res.removed) {
+            return Response.json({ error: "Job not found" }, { status: 404 });
+          }
+          return Response.json({ ok: true, config: res.config });
+        }
+
+        if (request.method === "POST" && url.pathname === "/api/digest") {
+          const body =
+            request.headers.get("Content-Type")?.includes("application/json")
+              ? ((await request.json()) as { sendToTelegram?: boolean; force?: boolean })
+              : {};
+          const html = await generateLiveDigestHtml(env, Date.now(), Boolean(body.force));
+          if (body.sendToTelegram) {
+            await sendTelegramHtml(env, html);
+          }
+          return Response.json({ ok: true, html });
+        }
+
+        if (request.method === "POST" && url.pathname === "/api/keepalive") {
+          const config = await loadHubConfig(env);
+          const sweep = await runKeepAliveSweep(env, config);
+          return Response.json({ ok: true, ...sweep });
+        }
       }
 
       return Response.json({ error: "Not found" }, { status: 404 });

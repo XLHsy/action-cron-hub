@@ -85,6 +85,7 @@ export interface ActiveBatch {
 
 export interface LatestRunSummary {
   jobId: string;
+  runId?: number;
   status: RunTrackerStatus;
   conclusion: GitHubRunConclusion;
   finishedAt: string;
@@ -96,11 +97,11 @@ export interface LatestRunSummary {
 export interface HubPersistedState {
   /** Maps `jobId` -> last matched UTC minute epoch (ms) to prevent duplicate triggers. */
   firedMap: Record<string, number>;
-  /** Job IDs paused dynamically via Telegram `/pause <id>`. */
+  /** Job IDs paused dynamically via Telegram `/pause <id>` or Web UI. */
   pausedJobs: string[];
   /** Currently tracked workflow batches awaiting completion & digest notification. */
   activeBatches: ActiveBatch[];
-  /** Latest completed run snapshot per job ID for instant `/status` rendering. */
+  /** Latest completed run snapshot per job ID for instant `/status` & `/digest` rendering. */
   latestRuns: Record<string, LatestRunSummary>;
   /** ISO timestamp of the last 60-day inactivity keepalive sweep. */
   lastKeepAliveAt?: string;
@@ -157,18 +158,60 @@ export interface GitHubWorkflowInfo {
     | "disabled_manually";
 }
 
+export interface TelegramInlineKeyboardButton {
+  text: string;
+  callback_data?: string;
+  url?: string;
+}
+
+export interface TelegramInlineKeyboardMarkup {
+  inline_keyboard: TelegramInlineKeyboardButton[][];
+}
+
+export interface TelegramMessage {
+  message_id: number;
+  text?: string;
+  chat: {
+    id: number;
+    type: string;
+  };
+  from?: {
+    id: number;
+    username?: string;
+  };
+}
+
+export interface TelegramCallbackQuery {
+  id: string;
+  data?: string;
+  from: {
+    id: number;
+    username?: string;
+  };
+  message?: TelegramMessage;
+}
+
 export interface TelegramUpdate {
   update_id: number;
-  message?: {
-    message_id: number;
-    text?: string;
-    chat: {
-      id: number;
-      type: string;
-    };
-    from?: {
-      id: number;
-      username?: string;
-    };
-  };
+  message?: TelegramMessage;
+  callback_query?: TelegramCallbackQuery;
+}
+
+export type ActionCategory = "checkin" | "sync" | "devops" | "template";
+
+export interface RecommendedActionItem {
+  id: string;
+  icon: string;
+  name: string;
+  category: ActionCategory;
+  stars: string;
+  upstreamRepo: string;
+  repoUrl: string;
+  suggestedId: string;
+  suggestedWorkflow: string;
+  suggestedCron: string;
+  secretsNeeded: string[];
+  description: string;
+  setupTip: string;
+  starterYaml?: string;
 }

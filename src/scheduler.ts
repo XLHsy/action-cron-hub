@@ -5,6 +5,7 @@ import {
   ensureWorkflowActive,
   fetchRunLogTail,
   findMatchingWorkflowRun,
+  getLatestWorkflowRun,
   getWorkflowRun,
   rerunFailedJobs,
 } from "./github";
@@ -18,11 +19,18 @@ import type {
   JobRunTracker,
 } from "./types";
 
-const CRON_LOOKBACK_WINDOW_MS = 6 * 60_000; // 6-minute sliding lookback for */5 * * * *
+const CRON_LOOKBACK_WINDOW_MS = 6 * 60_000;
 const MIN_AGE_BEFORE_POLL_MS = 15_000;
 const REDELIVER_AFTER_MS = 3 * 60_000;
 const MISSED_GIVE_UP_AFTER_MS = 10 * 60_000;
-const KEEPALIVE_INTERVAL_MS = 7 * 24 * 3600_000; // Weekly 60-day inactivity check
+const KEEPALIVE_INTERVAL_MS = 7 * 24 * 3600_000;
+/** Protects Cloudflare Workers Free plan's 50-subrequest ceiling even when 25+ repos are configured. */
+const MAX_GITHUB_SETTLEMENTS_PER_INVOCATION = 10;
+
+interface SubrequestBudget {
+  settledOrFetched: number;
+  maxAllowed: number;
+}
 
 function isItemSettled(item: JobRunTracker): boolean {
   return (
@@ -158,13 +166,19 @@ async function pollSingleItem(
   env: AppEnv,
   state: HubPersistedState,
   nowMs: number,
+  budget: SubrequestBudget,
+  bypassMinAge = false,
 ): Promise<void> {
-  if (isItemSettled(item) || !env.GITHUB_PAT) {
+  if (
+    isItemSettled(item) ||
+    !env.GITHUB_PAT ||
+    budget.settledOrFetched >= budget.maxAllowed
+  ) {
     return;
   }
 
   const dispatchedMs = Date.parse(item.dispatchedAt);
-  if (nowMs - dispatchedMs < MIN_AGE_BEFORE_POLL_MS) {
+  if (!bypassMinAge && nowMs - dispatchedMs < MIN_AGE_BEFORE_POLL_MS) {
     return;
   }
 
@@ -254,6 +268,7 @@ async function pollSingleItem(
       item.errorDetail = `运行超过 ${item.timeoutMinutes} 分钟仍未结束`;
       state.latestRuns[item.jobId] = {
         jobId: item.jobId,
+        runId: run.id,
         status: "timed_out",
         conclusion: null,
         finishedAt: item.completedAt,
@@ -264,7 +279,6 @@ async function pollSingleItem(
     return;
   }
 
-  // Run reached `completed`
   const isRetriableFailure =
     run.conclusion === "failure" || run.conclusion === "timed_out";
 
@@ -291,11 +305,12 @@ async function pollSingleItem(
     }
   }
 
+  budget.settledOrFetched += 1;
   item.status = "completed";
   item.conclusion = run.conclusion;
   item.completedAt = run.updated_at;
 
-  const configuredTail = Number(env.LOG_TAIL_LINES || 6);
+  const configuredTail = Number(env.LOG_TAIL_LINES || 4);
   const digestLines =
     run.conclusion === "success"
       ? Math.min(Math.max(configuredTail, 3), 15)
@@ -319,6 +334,7 @@ async function pollSingleItem(
 
   state.latestRuns[item.jobId] = {
     jobId: item.jobId,
+    runId: run.id,
     status: "completed",
     conclusion: item.conclusion,
     finishedAt: item.completedAt,
@@ -326,6 +342,179 @@ async function pollSingleItem(
     htmlUrl: item.htmlUrl,
     summary: item.logSummary,
   };
+}
+
+/**
+ * Immediately polls any active batches when the user clicks `[🔄 刷新同步]`
+ * in Telegram or Web UI so manual triggers settle without waiting for the 5-min cron.
+ */
+export async function syncActiveBatchesNow(
+  env: AppEnv,
+  nowMs = Date.now(),
+): Promise<{ completedBatches: number; activeRemaining: number }> {
+  const state = await loadHubState(env);
+  if (state.activeBatches.length === 0 || !env.GITHUB_PAT) {
+    return { completedBatches: 0, activeRemaining: state.activeBatches.length };
+  }
+
+  const config = await loadHubConfig(env);
+  const budget: SubrequestBudget = {
+    settledOrFetched: 0,
+    maxAllowed: MAX_GITHUB_SETTLEMENTS_PER_INVOCATION,
+  };
+
+  let completedBatches = 0;
+  const remaining: ActiveBatch[] = [];
+  for (const batch of state.activeBatches) {
+    const createdAtMs = Date.parse(batch.createdAt);
+    for (const item of batch.items) {
+      await pollSingleItem(item, createdAtMs, env, state, nowMs, budget, true);
+    }
+    if (batch.items.every(isItemSettled)) {
+      const digestHtml = formatBatchDigestHtml(batch, config, env, nowMs);
+      await sendTelegramHtml(env, digestHtml);
+      completedBatches += 1;
+    } else {
+      remaining.push(batch);
+    }
+  }
+
+  state.activeBatches = remaining;
+  await saveHubState(env, state, nowMs);
+  return { completedBatches, activeRemaining: remaining.length };
+}
+
+/**
+ * Builds an on-demand N-in-1 Consolidated Digest across all enabled jobs using
+ * their latest GitHub Actions runs (caching extracted log summaries in `hub:state`).
+ */
+export async function generateLiveDigestHtml(
+  env: AppEnv,
+  nowMs = Date.now(),
+  forceRefreshLogs = false,
+): Promise<string> {
+  const config = await loadHubConfig(env);
+  const state = await loadHubState(env);
+  const defaultTz = config.timezone || env.DEFAULT_TIMEZONE || "Asia/Shanghai";
+
+  if (!env.GITHUB_PAT) {
+    return "❌ 未配置 <code>GITHUB_PAT</code> Secret，无法拉取实时战报。";
+  }
+
+  const enabledJobs = config.jobs.filter((j) => j.enabled !== false);
+  const items: JobRunTracker[] = [];
+  let stateUpdated = false;
+  let fetchedCount = 0;
+  const configuredTail = Math.min(Math.max(Number(env.LOG_TAIL_LINES || 4), 3), 12);
+
+  for (const job of enabledJobs) {
+    const cached = state.latestRuns[job.id];
+    let run = null;
+
+    if (fetchedCount < MAX_GITHUB_SETTLEMENTS_PER_INVOCATION) {
+      run = await getLatestWorkflowRun({
+        pat: env.GITHUB_PAT,
+        repo: job.repo,
+        workflow: job.workflow,
+      });
+    }
+
+    if (run) {
+      const canReuseCachedSummary =
+        !forceRefreshLogs &&
+        cached &&
+        cached.runId === run.id &&
+        typeof cached.summary === "string" &&
+        cached.summary.length > 0;
+
+      let summary = cached?.summary ?? "";
+      if (
+        !canReuseCachedSummary &&
+        run.status === "completed" &&
+        fetchedCount < MAX_GITHUB_SETTLEMENTS_PER_INVOCATION
+      ) {
+        fetchedCount += 1;
+        summary = await fetchRunLogTail({
+          pat: env.GITHUB_PAT,
+          repo: job.repo,
+          runId: run.id,
+          maxLines: run.conclusion === "success" ? configuredTail : 10,
+          forDigest: true,
+          extractRegex: job.extractRegex,
+        });
+
+        const t0 = Date.parse(run.run_started_at ?? run.created_at);
+        const t1 = Date.parse(run.updated_at);
+        state.latestRuns[job.id] = {
+          jobId: job.id,
+          runId: run.id,
+          status: "completed",
+          conclusion: run.conclusion,
+          finishedAt: run.updated_at,
+          durationSeconds: Number.isFinite(t0) && Number.isFinite(t1) && t1 >= t0 ? (t1 - t0) / 1000 : undefined,
+          htmlUrl: run.html_url,
+          summary,
+        };
+        stateUpdated = true;
+      }
+
+      items.push({
+        jobId: job.id,
+        jobName: job.name,
+        repo: job.repo,
+        workflow: job.workflow,
+        ref: job.ref || "main",
+        dispatchedAt: run.created_at,
+        startedAt: run.run_started_at ?? run.created_at,
+        completedAt: run.status === "completed" ? run.updated_at : undefined,
+        status: run.status === "completed" ? "completed" : "running",
+        conclusion: run.conclusion,
+        runId: run.id,
+        htmlUrl: run.html_url,
+        redeliverCount: 0,
+        retryCount: 0,
+        maxRetries: job.maxRetries ?? 1,
+        timeoutMinutes: job.timeoutMinutes ?? 75,
+        logSummary: summary,
+      });
+    } else if (cached) {
+      items.push({
+        jobId: job.id,
+        jobName: job.name,
+        repo: job.repo,
+        workflow: job.workflow,
+        ref: job.ref || "main",
+        dispatchedAt: cached.finishedAt,
+        startedAt: cached.finishedAt,
+        completedAt: cached.durationSeconds !== undefined
+          ? new Date(Date.parse(cached.finishedAt) + cached.durationSeconds * 1000).toISOString()
+          : cached.finishedAt,
+        status: cached.status,
+        conclusion: cached.conclusion,
+        runId: cached.runId,
+        htmlUrl: cached.htmlUrl,
+        redeliverCount: 0,
+        retryCount: 0,
+        maxRetries: 1,
+        timeoutMinutes: 75,
+        logSummary: cached.summary,
+      });
+    }
+  }
+
+  if (stateUpdated) {
+    await saveHubState(env, state, nowMs);
+  }
+
+  const syntheticBatch: ActiveBatch = {
+    batchId: `snapshot-${nowMs}`,
+    source: "telegram",
+    label: `${formatLocalDateTime(nowMs, defaultTz)} 实时快照`,
+    createdAt: new Date(nowMs).toISOString(),
+    items,
+  };
+
+  return formatBatchDigestHtml(syntheticBatch, config, env, nowMs);
 }
 
 export async function runKeepAliveSweep(
@@ -374,10 +563,6 @@ export interface ScheduledTickSummary {
   kvWritten: boolean;
 }
 
-/**
- * Main 5-minute heartbeat state machine.
- * Performs ZERO KV writes on idle ticks to preserve >98% of Cloudflare's free KV write quota.
- */
 export async function runScheduledTick(
   env: AppEnv,
   nowMs = Date.now(),
@@ -408,7 +593,6 @@ export async function runScheduledTick(
   const dueJobs: JobConfig[] = [];
   let batchMinuteMs: number | null = null;
 
-  // 1. Evaluate timezone-aware cron schedules over the last 6-minute window
   const windowStartMs = nowMs - CRON_LOOKBACK_WINDOW_MS;
   for (const job of config.jobs) {
     if (job.enabled === false || pausedSet.has(job.id)) {
@@ -422,7 +606,7 @@ export async function runScheduledTick(
     }
 
     if (state.firedMap[job.id] === match.matchedEpochMinuteMs) {
-      continue; // Already fired for this exact cron minute
+      continue;
     }
 
     state.firedMap[job.id] = match.matchedEpochMinuteMs;
@@ -450,14 +634,18 @@ export async function runScheduledTick(
     );
   }
 
-  // 2. Poll active batches and emit N-in-1 consolidated digests when settled
   let completedBatches = 0;
+  const budget: SubrequestBudget = {
+    settledOrFetched: 0,
+    maxAllowed: MAX_GITHUB_SETTLEMENTS_PER_INVOCATION,
+  };
+
   if (state.activeBatches.length > 0) {
     const remainingBatches: ActiveBatch[] = [];
     for (const batch of state.activeBatches) {
       const createdAtMs = Date.parse(batch.createdAt);
       for (const item of batch.items) {
-        await pollSingleItem(item, createdAtMs, env, state, nowMs);
+        await pollSingleItem(item, createdAtMs, env, state, nowMs, budget, false);
       }
 
       if (batch.items.every(isItemSettled)) {
@@ -479,9 +667,13 @@ export async function runScheduledTick(
     stateDirty = true;
   }
 
-  // 3. Weekly 60-day inactivity keepalive check
+  // Run weekly keepalive sweep only on idle ticks so subrequest budget stays ample
   const lastKeepAliveMs = state.lastKeepAliveAt ? Date.parse(state.lastKeepAliveAt) : 0;
-  if (!lastKeepAliveMs || nowMs - lastKeepAliveMs >= KEEPALIVE_INTERVAL_MS) {
+  if (
+    dueJobs.length === 0 &&
+    budget.settledOrFetched === 0 &&
+    (!lastKeepAliveMs || nowMs - lastKeepAliveMs >= KEEPALIVE_INTERVAL_MS)
+  ) {
     const seenKeys = new Set<string>();
     const rescued: string[] = [];
 

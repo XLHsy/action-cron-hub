@@ -127,15 +127,24 @@ npm run register-webhook
 
 ---
 
-## Telegram 交互命令一览
+## Telegram 按钮式交互中心 & 可视化签到广场
+
+除了传统的命令行指令外，`action-cron-hub` 内置了完整的**Telegram 按钮式面板**与**零前端依赖 Web 控制台（含推荐 Check-in Actions 广场）**：
+
+- **Telegram 原地按钮面板**：发送 `/panel`（或 `/start`、`/status`）即可呼出宫格按钮，直接点按钮**查末尾日志、单跑任务、暂停/恢复、60 天保活巡检、一键生成实时 N 合 1 战报**，全程原地刷新消息不刷屏！
+- **内置精选签到广场（Web & TG 双端可逛）**：访问 Worker 根路径 `/`（或点击 Telegram 面板底部的「🌐 打开可视化控制台 & 推荐签到广场」免密直达），即可按分类浏览高星活跃的 GitHub Actions 自动签到/同步项目（如 `BiliBiliToolPro`、`Sitoi/dailycheckin`、`MihoyoBBSTools`、`WeRead2Notion-Pro` 等），支持**一键复制免写推送的 Workflow YAML** 并**一键填入纳管配置实时存入 KV**，无需改代码重部署！
+
+### 常用指令一览
 
 | 命令 | 说明 | 示例 |
 | :--- | :--- | :--- |
-| `/status` | 查看所有任务的启用/暂停状态、Cron 表达式及最近一次运行耗时与链接 | `/status` |
+| `/panel` / `/status` | 呼出交互式按钮总控面板，查看所有任务状态与快捷操作按钮 | `/panel` |
+| `/digest` | 立即拉取所有托管仓库最近一次运行日志，实时合成 1 份 N 合 1 战报 | `/digest` |
+| `/explore` | 在 Telegram 聊天框内分类浏览高星 Check-in Actions 精选推荐库 | `/explore` |
 | `/run <id\|all> [k=v]` | 立即触发单个或全部任务，支持动态透传 `workflow_dispatch` 的 `inputs` 参数 | `/run long-task target_minutes=15` |
-| `/logs <id> [行数]` | 直接在聊天框拉取该任务最近一次运行的干净末尾日志（默认 20 行，最高 50 行） | `/logs db-backup 30` |
-| `/pause <id>` | 临时暂停某任务的定时触发（实时写入 KV，无需改代码重部署） | `/pause db-backup` |
-| `/resume <id>` | 恢复被暂停的任务 | `/resume db-backup` |
+| `/logs <id> [行数]` | 直接拉取该任务最近一次运行的干净末尾日志（默认 20 行，最高 50 行） | `/logs db-backup 30` |
+| `/add` & `/remove` | 直接在聊天框动态新增或移除托管仓库（实时写入 KV） | `/add v2ex V2EX签到 user/repo wf.yml` |
+| `/pause` & `/resume` | 临时暂停或恢复某任务的定时触发 | `/pause db-backup` |
 | `/keepalive` | 立即手动巡检所有托管仓库，自动唤醒因 60 天无提交被停用的工作流 | `/keepalive` |
 
 ---

@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * Registers the Telegram Bot Webhook (`X-Telegram-Bot-Api-Secret-Token`)
+ * Registers the Telegram Bot Webhook (`X-Telegram-Bot-Api-Secret-Token` + `callback_query`)
  * and configures the native Telegram `/` command autocomplete menu.
  *
  * Usage:
@@ -22,13 +22,15 @@ const webhookEndpoint = `${workerUrl}/telegram/webhook`;
 const tgBase = `https://api.telegram.org/bot${botToken}`;
 
 const commands = [
-  { command: "status", description: "查看所有定时任务状态与最近运行结果" },
-  { command: "run", description: "手动触发任务：/run <任务ID|all> [k=v]" },
-  { command: "logs", description: "查看最近一次运行日志：/logs <任务ID> [行数]" },
-  { command: "pause", description: "暂停指定任务的定时触发：/pause <任务ID>" },
-  { command: "resume", description: "恢复指定任务的定时触发：/resume <任务ID>" },
-  { command: "keepalive", description: "立即巡检并唤醒 60 天无提交休眠工作流" },
-  { command: "help", description: "显示帮助与已托管任务列表" },
+  { command: "panel", description: "🎛️ 打开可视化按钮总控面板（查日志/单跑/开关）" },
+  { command: "digest", description: "📊 立即拉取全部仓库最新结果生成 N合1 战报" },
+  { command: "explore", description: "🌟 浏览精选高星 Check-in Actions 推荐库" },
+  { command: "status", description: "📈 查看所有定时任务状态总览" },
+  { command: "run", description: "⚡ 手动触发任务：/run <任务ID|all> [k=v]" },
+  { command: "logs", description: "📜 查看最近一次运行日志：/logs <任务ID> [行数]" },
+  { command: "add", description: "➕ 动态纳管新任务：/add <id> <名> <库> <yml>" },
+  { command: "keepalive", description: "🛡️ 巡检并唤醒 60 天无提交休眠工作流" },
+  { command: "help", description: "🤖 查看完整命令说明" },
 ];
 
 const setWebhookResp = await fetch(`${tgBase}/setWebhook`, {
@@ -37,7 +39,7 @@ const setWebhookResp = await fetch(`${tgBase}/setWebhook`, {
   body: JSON.stringify({
     url: webhookEndpoint,
     secret_token: webhookSecret,
-    allowed_updates: ["message"],
+    allowed_updates: ["message", "callback_query"],
     drop_pending_updates: true,
   }),
 });
@@ -58,5 +60,5 @@ if (!setCommandsResp.ok || !commandsJson.ok) {
   process.exit(1);
 }
 
-console.log(`✅ Webhook registered: ${webhookEndpoint}`);
+console.log(`✅ Webhook registered (message + callback_query): ${webhookEndpoint}`);
 console.log(`✅ Registered ${commands.length} Telegram bot menu commands.`);

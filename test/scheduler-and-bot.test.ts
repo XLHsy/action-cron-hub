@@ -429,4 +429,103 @@ describe("Scheduler State Machine & Telegram Interactive Console", () => {
     await sendCmd("/logs demo 10");
     expect(tgReplies.at(-1)).toContain("Hello from action log &lt;ok&gt;");
   });
+
+  it("serves Web UI + Recommended Check-in Catalog and handles Telegram inline button callbacks", async () => {
+    const kv = new MemoryKV();
+    const env = createTestEnv(kv);
+
+    const editedPanels: string[] = [];
+    const answeredCallbacks: string[] = [];
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = String(input);
+      if (url.endsWith("/editMessageText")) {
+        editedPanels.push(String(init?.body));
+        return Response.json({ ok: true });
+      }
+      if (url.endsWith("/answerCallbackQuery")) {
+        const body = JSON.parse(String(init?.body)) as { text?: string };
+        answeredCallbacks.push(body.text ?? "");
+        return Response.json({ ok: true });
+      }
+      return Response.json({ ok: true });
+    });
+
+    // 1. GET / serves Web Console & Recommended Check-in Actions Marketplace HTML
+    const { ctx: c1 } = createExecutionContext();
+    const uiResp = await worker.fetch(new Request("https://hub.example.workers.dev/"), env, c1);
+    expect(uiResp.status).toBe(200);
+    const uiHtml = await uiResp.text();
+    expect(uiHtml).toContain("推荐 Check-in 精选广场");
+    expect(uiHtml).toContain("BiliBiliToolPro");
+
+    // 2. GET /api/catalog returns curated check-in repositories publicly
+    const { ctx: c2 } = createExecutionContext();
+    const catResp = await worker.fetch(
+      new Request("https://hub.example.workers.dev/api/catalog"),
+      env,
+      c2,
+    );
+    const catData = (await catResp.json()) as { items: Array<{ id: string }> };
+    expect(catData.items.length).toBeGreaterThanOrEqual(8);
+
+    // 3. POST /api/jobs dynamically adds a new job via Bearer TRIGGER_SECRET
+    const { ctx: c3 } = createExecutionContext();
+    const addResp = await worker.fetch(
+      new Request("https://hub.example.workers.dev/api/jobs", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: "Bearer top_secret_http_trigger",
+        },
+        body: JSON.stringify({
+          id: "v2ex",
+          name: "V2EX每日签到",
+          repo: "octocat/v2ex-checkin",
+          workflow: "checkin.yml",
+          cron: "30 8 * * *",
+        }),
+      }),
+      env,
+      c3,
+    );
+    expect(addResp.status).toBe(200);
+
+    // 4. Telegram Inline Button callback (`rec:item:bilitool` and `tog:v2ex`) edits panel in-place
+    const sendCallback = async (data: string) => {
+      const { ctx, flush } = createExecutionContext();
+      const resp = await worker.fetch(
+        new Request("https://hub.example.workers.dev/telegram/webhook", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "X-Telegram-Bot-Api-Secret-Token": "top_secret_webhook_token",
+          },
+          body: JSON.stringify({
+            update_id: 99,
+            callback_query: {
+              id: "cb_1",
+              data,
+              from: { id: 88888888 },
+              message: {
+                message_id: 500,
+                chat: { id: 88888888, type: "private" },
+              },
+            },
+          }),
+        }),
+        env,
+        ctx,
+      );
+      expect(resp.status).toBe(200);
+      await flush();
+    };
+
+    await sendCallback("rec:item:bilitool");
+    expect(editedPanels.at(-1)).toContain("RayWangQvQ/BiliBiliToolPro");
+
+    await sendCallback("tog:v2ex");
+    expect(answeredCallbacks.at(-1)).toContain("已暂停：V2EX每日签到");
+    expect(editedPanels.at(-1)).toContain("⏸️ 已暂停 · V2EX每日签到");
+  });
 });

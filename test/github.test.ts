@@ -30,6 +30,25 @@ describe("GitHub Actions Client & Log Streaming", () => {
     expect(digestSummary).toBe("✅ 签到成功：获得 +30 积分\n当前总积分：1280");
   });
 
+  it("strips checkout git commands, commit SHAs, pip progress bars, and BiliBiliToolPro push receipts", () => {
+    const rawRealWorld = [
+      "2026-12-02T02:56:20.0000000Z [command]/usr/bin/git log -1 --format=%H",
+      "2026-12-02T02:56:20.1000000Z c251a6dd9e321f0ab4838e2ed34b0746e0fa963b",
+      "2026-12-02T02:56:21.0000000Z Collecting pycryptodome",
+      "2026-12-02T02:56:21.5000000Z    ━━━━━━━━━━━━━━━━━━━━ 3.5/3.5 MB 65.1 MB/s",
+      "2026-12-02T02:56:38.0000000Z [02:56:38 INF] 【硬币余额】659",
+      "2026-12-02T02:56:38.1000000Z [02:56:38 INF] 登录成功，经验+5 √",
+      "2026-12-02T02:56:45.0000000Z [02:56:45 INF] =========结束=========",
+      "2026-12-02T02:56:45.1000000Z [02:56:45 INF] 4.2.3 开源 by https://github.com/RayWangQvQ/BiliBiliToolPro",
+      "2026-12-02T02:56:45.8031451Z 2026-12-02T02:56:45.8031451Z 开始推送到:Telegram机器人",
+      '2026-12-02T02:56:46.3735674Z 2026-12-02T02:56:46.3735674Z Response content: {"ok":true,"result":{"message_id":16}}',
+      "2026-12-02T02:56:47.0000000Z Post job cleanup.",
+    ].join("\n");
+
+    const out = extractCleanActionLog(rawRealWorld, { maxLines: 4, forDigest: true });
+    expect(out).toBe("【硬币余额】659\n登录成功，经验+5 √");
+  });
+
   it("streams response tail within maxBytes budget without buffering entire stream", async () => {
     const encoder = new TextEncoder();
     const chunks = Array.from({ length: 20 }, (_, idx) =>
