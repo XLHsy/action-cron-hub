@@ -196,6 +196,21 @@ describe("Three-Mode Configuration: TG Setup Wizard, Auto-Scan, and AI NLP/LLM",
     expect(parseNaturalTimeToCron("每30分钟")).toBe("*/30 * * * *");
 
     const kv = new MemoryKV();
+    await kv.put(
+      "config:jobs",
+      JSON.stringify({
+        timezone: "Asia/Shanghai",
+        jobs: [
+          {
+            id: "db-backup",
+            name: "生产数据库每日快照",
+            repo: "demo/infra-backups",
+            workflow: "daily_backup.yml",
+            cron: "30 8 * * *",
+          },
+        ],
+      }),
+    );
     const env = createEnv(kv, { GITHUB_PAT: "github_pat_ok" });
     const sentMessages: string[] = [];
 
