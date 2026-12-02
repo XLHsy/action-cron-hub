@@ -149,6 +149,16 @@ npm run register-webhook
 
 ---
 
+## Option 3: Deploy with an AI Agent (Antigravity / Codex / Claude Code / Cursor)
+
+This repository includes a machine-actionable [`AGENTS.md`](./AGENTS.md) runbook. Paste the following prompt into **Google Antigravity, OpenAI Codex, Claude Code, or Cursor**, and your agent will provision `STATE_KV`, deploy the Worker, register the webhook, and hand you the one-click Telegram claim link:
+
+```text
+Deploy https://github.com/XLHsy/action-cron-hub to my Cloudflare account. Read AGENTS.md in the repository root first and follow its automated setup steps to create STATE_KV, deploy the Worker, and guide me through claiming my Telegram bot.
+```
+
+---
+
 ## Everyday Usage & Configuration
 
 ### 1. Telegram Setup Wizard & Inline Control Panel

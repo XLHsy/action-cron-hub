@@ -149,6 +149,16 @@ npm run register-webhook
 
 ---
 
+## 方式三：交给 AI Agent 自动部署（Antigravity / Codex / Claude Code / Cursor）
+
+本仓库根目录内置了面向 AI 编程助手的标准化自动部署手册 [`AGENTS.md`](./AGENTS.md)。直接把下面这段话复制发给你的 **Antigravity、Codex、Claude Code 或 Cursor**，Agent 会自动完成克隆、建 KV、部署上线、绑定 Webhook 并给出 Telegram 一键认主链接：
+
+```text
+请帮我把 https://github.com/XLHsy/action-cron-hub 部署到我的 Cloudflare 账号：请先阅读仓库根目录的 AGENTS.md，按里面的步骤自动创建 STATE_KV、完成部署，并引导我完成 Telegram Bot 绑定与认主。
+```
+
+---
+
 ## 日常配置与使用方式
 
 ### 1. Telegram 引导向导与按钮总控台
