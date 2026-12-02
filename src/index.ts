@@ -66,11 +66,23 @@ export default {
 
       // Public non-sensitive bootstrap status (enables zero-CLI setup wizard & Guide Bot health probe)
       if (request.method === "GET" && url.pathname === "/api/bootstrap/status") {
+        if (isGuideMode) {
+          return Response.json({
+            ok: true,
+            mode: "guide",
+            initialized: true,
+            hasBot: Boolean(env.TG_BOT_TOKEN),
+            hasOwner: false,
+            hasPat: false,
+            needsBootstrap: false,
+            awaitingOwnerClaim: false,
+          });
+        }
         const dyn = await loadDynamicSettings(env);
         const status = computeBootstrapStatus(env, dyn);
         return Response.json({
           ok: true,
-          mode: isGuideMode ? "guide" : "hub",
+          mode: "hub",
           ...status,
         });
       }
@@ -103,6 +115,9 @@ export default {
 
       // 3. Authenticated Management APIs (`/api/*`)
       if (url.pathname.startsWith("/api/")) {
+        if (isGuideMode) {
+          return Response.json({ error: "Not available in guide mode" }, { status: 403 });
+        }
         const effectiveEnv = await resolveEffectiveEnv(env);
         if (!(await checkBearerAuth(request, effectiveEnv))) {
           return Response.json({ error: "Unauthorized" }, { status: 401 });

@@ -13,9 +13,13 @@
   <a href="https://deploy.workers.cloudflare.com/?url=https://github.com/XLHsy/action-cron-hub">
     <img src="https://deploy.workers.cloudflare.com/button" alt="Deploy to Cloudflare" />
   </a>
+  &nbsp;
+  <a href="https://t.me/actioncronbot">
+    <img src="https://img.shields.io/badge/Telegram-%E4%BD%93%E9%AA%8C_TG_%E9%83%A8%E7%BD%B2%E5%BC%95%E5%AF%BC%E5%8A%A9%E6%89%8B_@actioncronbot-26A5E4?style=for-the-badge&logo=telegram&logoColor=white" alt="Telegram Guide Bot" />
+  </a>
 </p>
 
-> **3 分钟零命令行上线**：点击上方按钮自动部署到你的免费 Cloudflare 账号 → 打开部署后的网址粘贴 `@BotFather` Bot Token 一键激活 → 点击专属链接回 Telegram 点 `Start` 认主并自动扫库纳管！（也支持内置 `BOT_MODE=guide` 运行公开部署引导小助手机器人。）
+> **3 分钟零命令行上线**：可以先打开官方引导机器人 [**`@actioncronbot`**](https://t.me/actioncronbot) 逛精选签到库、翻译中文 Cron、看分步教程；然后点击上方按钮一键部署到你自己的免费 Cloudflare 账号 → 打开部署后的网址粘贴 `@BotFather` Bot Token 一键激活 → 点击专属链接回 Telegram 点 `Start` 认主并自动扫库纳管！
 
 ---
 

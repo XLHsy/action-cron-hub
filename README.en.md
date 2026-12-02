@@ -10,8 +10,9 @@
 [![Runtime Dependencies](https://img.shields.io/badge/Runtime_Deps-0-success)](./package.json)
 
 [![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/XLHsy/action-cron-hub)
+[![Telegram Guide Bot](https://img.shields.io/badge/Telegram-Try_Onboarding_Bot_@actioncronbot-26A5E4?style=for-the-badge&logo=telegram&logoColor=white)](https://t.me/actioncronbot)
 
-> **Zero-CLI 3-Minute Setup**: Click **Deploy to Cloudflare** → open your deployed Worker URL and paste your `@BotFather` Bot Token → click the generated Telegram deep-link to claim ownership and auto-scan your GitHub repositories! Also supports a public zero-trust onboarding concierge mode (`BOT_MODE=guide`).
+> **Zero-CLI 3-Minute Setup**: Try [**`@actioncronbot`**](https://t.me/actioncronbot) for an interactive setup walkthrough, cron translator, and curated check-in catalog — or click **Deploy to Cloudflare** → open your deployed Worker URL and paste your `@BotFather` Bot Token → click the generated Telegram deep-link to claim ownership and auto-scan your GitHub repositories!
 
 ---
 
