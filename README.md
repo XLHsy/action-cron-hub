@@ -9,6 +9,14 @@
 [![TypeScript](https://img.shields.io/badge/TypeScript-Strict-3178C6?logo=typescript&logoColor=white)](./tsconfig.json)
 [![Runtime Dependencies](https://img.shields.io/badge/Runtime_Deps-0-success)](./package.json)
 
+<p align="left">
+  <a href="https://deploy.workers.cloudflare.com/?url=https://github.com/XLHsy/action-cron-hub">
+    <img src="https://deploy.workers.cloudflare.com/button" alt="Deploy to Cloudflare" />
+  </a>
+</p>
+
+> **3 分钟零命令行上线**：点击上方按钮自动部署到你的免费 Cloudflare 账号 → 打开部署后的网址粘贴 `@BotFather` Bot Token 一键激活 → 点击专属链接回 Telegram 点 `Start` 认主并自动扫库纳管！（也支持内置 `BOT_MODE=guide` 运行公开部署引导小助手机器人。）
+
 ---
 
 ## 为什么需要 `action-cron-hub`？
@@ -45,7 +53,25 @@ flowchart LR
 
 ---
 
-## 5 分钟快速部署
+## 3 分钟零命令行部署（推荐新手）
+
+1. **向 `@BotFather` 申请机器人**：发送 `/newbot` 获取 `TG_BOT_TOKEN`。
+2. **一键部署到 Cloudflare**：点击下方按钮登录 GitHub 与 Cloudflare，系统会自动克隆仓库、创建 `STATE_KV` 并发布到 `https://action-cron-hub.<你的子域>.workers.dev`：
+
+   [![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/XLHsy/action-cron-hub)
+
+3. **网页 1 步激活并认主**：用浏览器打开你刚部署的 Worker 网址，粘贴 `TG_BOT_TOKEN` 点击「⚡ 一键激活 Bot 并生成 TG 认主链接」（系统会自动注册 Webhook 与 `/` 菜单，并生成一次性认主链接）。
+4. **回 Telegram 点 `Start` 扫库完工**：点击认主链接打开你的机器人并点 `Start`，永久绑定你为唯一管理员后会自动弹出 `/setup` 向导——粘贴 GitHub Fine-grained PAT（自动 AES-256-GCM 加密并撤回消息）→ 点「自动扫描仓库纳管」勾选你要跑的仓库即可！
+
+### 可选：运行公开的「部署引导小助手」机器人（`BOT_MODE=guide`）
+如果你想运营一个公开的 Telegram 引导机器人帮社区用户完成部署、体检网址、翻译中文 Cron 与逛精选签到库（绝不索要任何用户密钥，误发 PAT 会立即撤回销毁），只需单独部署一个 Worker 并设置变量：
+- `BOT_MODE = "guide"`、`PUBLIC_REPO_URL = "https://github.com/XLHsy/action-cron-hub"`
+- Secret：`TG_BOT_TOKEN`、`TG_WEBHOOK_SECRET`
+- 运行 `BOT_MODE=guide TG_BOT_TOKEN="..." TG_WEBHOOK_SECRET="..." WORKER_URL="..." npm run register-webhook`
+
+---
+
+## 极客 CLI 部署方式（5 分钟）
 
 ### 1. 准备 GitHub Fine-grained PAT（最小权限原则）
 前往 GitHub **Settings → Developer settings → Personal access tokens → Fine-grained tokens → Generate new token**：

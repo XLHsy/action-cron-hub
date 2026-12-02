@@ -3,6 +3,7 @@ import { CATALOG_CATEGORIES, RECOMMENDED_ACTIONS } from "./catalog";
 import { loadHubConfig, loadHubState, saveHubState } from "./config";
 import { verifySecretToken } from "./crypto";
 import { discoverUserWorkflows, fetchRunLogTail, getLatestWorkflowRun } from "./github";
+import { handleGuideBotWebhook } from "./guide-bot";
 import { removeManagedJob, upsertManagedJob } from "./job-store";
 import {
   generateLiveDigestHtml,
@@ -11,7 +12,12 @@ import {
   syncActiveBatchesNow,
   triggerManualBatch,
 } from "./scheduler";
-import { resolveEffectiveEnv } from "./settings";
+import {
+  bootstrapHubInstance,
+  computeBootstrapStatus,
+  loadDynamicSettings,
+  resolveEffectiveEnv,
+} from "./settings";
 import { handleTelegramWebhook, sendTelegramHtml } from "./telegram";
 import type { AiConfigPlan, AppEnv, JobConfig } from "./types";
 import { renderWebAppHtml } from "./ui";
@@ -25,10 +31,14 @@ async function checkBearerAuth(request: Request, env: AppEnv): Promise<boolean> 
 export default {
   async fetch(request: Request, env: AppEnv, ctx: ExecutionContext): Promise<Response> {
     const url = new URL(request.url);
+    const isGuideMode = env.BOT_MODE?.trim().toLowerCase() === "guide";
 
     try {
-      // 1. Visual Web Console & Recommended Check-in Actions Hub
-      if (request.method === "GET" && (url.pathname === "/" || url.pathname === "/ui")) {
+      // 1. Visual Web Console & Zero-CLI Bootstrap Page
+      if (
+        request.method === "GET" &&
+        (url.pathname === "/" || url.pathname === "/ui" || url.pathname === "/init")
+      ) {
         return new Response(renderWebAppHtml(), {
           headers: {
             "Content-Type": "text/html; charset=utf-8",
@@ -42,7 +52,8 @@ export default {
         return Response.json({
           ok: true,
           service: "action-cron-hub",
-          version: "1.2.0",
+          version: "1.3.0",
+          mode: isGuideMode ? "guide" : "hub",
         });
       }
 
@@ -53,18 +64,49 @@ export default {
         });
       }
 
-      // 2. Telegram Bot Interactive Webhook (Commands + Inline Button Callbacks)
+      // Public non-sensitive bootstrap status (enables zero-CLI setup wizard & Guide Bot health probe)
+      if (request.method === "GET" && url.pathname === "/api/bootstrap/status") {
+        const dyn = await loadDynamicSettings(env);
+        const status = computeBootstrapStatus(env, dyn);
+        return Response.json({
+          ok: true,
+          mode: isGuideMode ? "guide" : "hub",
+          ...status,
+        });
+      }
+
+      // Zero-CLI one-time bootstrap endpoint (hard-locked permanently once owner claims or env secrets exist)
+      if (request.method === "POST" && url.pathname === "/api/bootstrap") {
+        if (isGuideMode) {
+          return Response.json({ error: "Guide mode does not support hub bootstrap" }, { status: 400 });
+        }
+        const body = (await request.json()) as {
+          botToken?: string;
+          adminKey?: string;
+        };
+        const res = await bootstrapHubInstance({
+          rawEnv: env,
+          workerOrigin: url.origin,
+          botToken: body.botToken || "",
+          customAdminKey: body.adminKey,
+        });
+        return Response.json(res, { status: res.ok ? 200 : 400 });
+      }
+
+      // 2. Telegram Bot Interactive Webhook (Guide Bot mode vs Personal Hub mode)
       if (request.method === "POST" && url.pathname === "/telegram/webhook") {
+        if (isGuideMode) {
+          return await handleGuideBotWebhook(request, env, ctx);
+        }
         return await handleTelegramWebhook(request, env, ctx);
       }
 
       // 3. Authenticated Management APIs (`/api/*`)
       if (url.pathname.startsWith("/api/")) {
-        if (!(await checkBearerAuth(request, env))) {
+        const effectiveEnv = await resolveEffectiveEnv(env);
+        if (!(await checkBearerAuth(request, effectiveEnv))) {
           return Response.json({ error: "Unauthorized" }, { status: 401 });
         }
-
-        const effectiveEnv = await resolveEffectiveEnv(env);
 
         if (request.method === "GET" && url.pathname === "/api/dashboard") {
           if (url.searchParams.get("sync") === "1") {
@@ -253,6 +295,9 @@ export default {
     env: AppEnv,
     ctx: ExecutionContext,
   ): Promise<void> {
+    if (env.BOT_MODE?.trim().toLowerCase() === "guide") {
+      return;
+    }
     ctx.waitUntil(
       resolveEffectiveEnv(env)
         .then((effectiveEnv) => runScheduledTick(effectiveEnv, controller.scheduledTime))

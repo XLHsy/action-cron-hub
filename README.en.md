@@ -9,6 +9,10 @@
 [![TypeScript](https://img.shields.io/badge/TypeScript-Strict-3178C6?logo=typescript&logoColor=white)](./tsconfig.json)
 [![Runtime Dependencies](https://img.shields.io/badge/Runtime_Deps-0-success)](./package.json)
 
+[![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/XLHsy/action-cron-hub)
+
+> **Zero-CLI 3-Minute Setup**: Click **Deploy to Cloudflare** → open your deployed Worker URL and paste your `@BotFather` Bot Token → click the generated Telegram deep-link to claim ownership and auto-scan your GitHub repositories! Also supports a public zero-trust onboarding concierge mode (`BOT_MODE=guide`).
+
 ---
 
 ## Why `action-cron-hub`?

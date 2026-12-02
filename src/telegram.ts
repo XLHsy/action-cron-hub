@@ -2024,8 +2024,9 @@ export async function handleTelegramWebhook(
   rawEnv: AppEnv,
   ctx: ExecutionContext,
 ): Promise<Response> {
+  const effectiveEnv = await resolveEffectiveEnv(rawEnv);
   const headerSecret = request.headers.get("X-Telegram-Bot-Api-Secret-Token");
-  const authorized = await verifySecretToken(headerSecret, rawEnv.TG_WEBHOOK_SECRET);
+  const authorized = await verifySecretToken(headerSecret, effectiveEnv.TG_WEBHOOK_SECRET);
   if (!authorized) {
     return Response.json({ error: "Unauthorized" }, { status: 401 });
   }
@@ -2036,21 +2037,19 @@ export async function handleTelegramWebhook(
   if (update.callback_query) {
     const cb = update.callback_query;
     const cbChatId = cb.message?.chat ? String(cb.message.chat.id) : "";
-    if (!rawEnv.TG_CHAT_ID || cbChatId !== String(rawEnv.TG_CHAT_ID).trim()) {
+    if (!effectiveEnv.TG_CHAT_ID || cbChatId !== String(effectiveEnv.TG_CHAT_ID).trim()) {
       return Response.json({ ok: true });
     }
 
     ctx.waitUntil(
-      resolveEffectiveEnv(rawEnv)
-        .then((env) => processTelegramCallback(cb, env, workerOrigin))
-        .catch((err: unknown) => {
-          console.error(
-            JSON.stringify({
-              event: "telegram_callback_error",
-              error: err instanceof Error ? err.message : String(err),
-            }),
-          );
-        }),
+      processTelegramCallback(cb, effectiveEnv, workerOrigin).catch((err: unknown) => {
+        console.error(
+          JSON.stringify({
+            event: "telegram_callback_error",
+            error: err instanceof Error ? err.message : String(err),
+          }),
+        );
+      }),
     );
     return Response.json({ ok: true });
   }
@@ -2061,7 +2060,55 @@ export async function handleTelegramWebhook(
   }
 
   const incomingChatId = String(message.chat.id);
-  if (!rawEnv.TG_CHAT_ID || incomingChatId !== String(rawEnv.TG_CHAT_ID).trim()) {
+  const trimmedText = message.text.trim();
+
+  // Zero-CLI First-Run Auto-Claim: `/start claim_<hex>` permanently binds the sole admin
+  if (!effectiveEnv.TG_CHAT_ID && trimmedText.toLowerCase().startsWith("/start ")) {
+    const claimArg = trimmedText.slice(7).trim();
+    const dyn = await loadDynamicSettings(rawEnv);
+    const notExpired =
+      !dyn.pendingClaimExpiresAtMs || Date.now() <= dyn.pendingClaimExpiresAtMs;
+    if (
+      dyn.pendingClaimCode &&
+      notExpired &&
+      (await verifySecretToken(claimArg, dyn.pendingClaimCode))
+    ) {
+      dyn.ownerChatId = incomingChatId;
+      dyn.initialized = true;
+      dyn.pendingClaimCode = undefined;
+      dyn.pendingClaimExpiresAtMs = undefined;
+      await saveDynamicSettings(rawEnv, dyn);
+
+      const claimedEnv: AppEnv = { ...effectiveEnv, TG_CHAT_ID: incomingChatId };
+      ctx.waitUntil(
+        (async () => {
+          await sendTelegramHtml(
+            claimedEnv,
+            [
+              "🎉 <b>认主成功！你已成为本 action-cron-hub 实例的唯一管理员。</b>",
+              `• 绑定 Chat ID：<code>${escapeHtml(incomingChatId)}</code>`,
+              "• 网页初始化入口已永久锁定关闭，其他任何用户均无法操控本机器人。",
+              "",
+              "👇 接下来直接在下方点「1️⃣ 绑定 GitHub PAT → 2️⃣ 自动扫描仓库」即可完工：",
+            ].join("\n"),
+            incomingChatId,
+          );
+          const wiz = await renderSetupWizardHome(claimedEnv);
+          await sendTelegramHtml(claimedEnv, wiz.html, incomingChatId, wiz.markup);
+        })().catch((err: unknown) => {
+          console.error(
+            JSON.stringify({
+              event: "telegram_claim_error",
+              error: err instanceof Error ? err.message : String(err),
+            }),
+          );
+        }),
+      );
+      return Response.json({ ok: true });
+    }
+  }
+
+  if (!effectiveEnv.TG_CHAT_ID || incomingChatId !== String(effectiveEnv.TG_CHAT_ID).trim()) {
     console.warn(
       JSON.stringify({
         event: "telegram_unauthorized_chat",
@@ -2071,28 +2118,24 @@ export async function handleTelegramWebhook(
     return Response.json({ ok: true });
   }
 
-  const trimmedText = message.text.trim();
   ctx.waitUntil(
-    resolveEffectiveEnv(rawEnv)
-      .then((env) =>
-        trimmedText.startsWith("/")
-          ? processTelegramCommand(trimmedText, incomingChatId, env, workerOrigin)
-          : handleConversationalInput({
-              text: trimmedText,
-              messageId: message.message_id,
-              chatId: incomingChatId,
-              env,
-              workerOrigin,
-            }),
-      )
-      .catch((err: unknown) => {
-        console.error(
-          JSON.stringify({
-            event: "telegram_message_error",
-            error: err instanceof Error ? err.message : String(err),
-          }),
-        );
-      }),
+    (trimmedText.startsWith("/")
+      ? processTelegramCommand(trimmedText, incomingChatId, effectiveEnv, workerOrigin)
+      : handleConversationalInput({
+          text: trimmedText,
+          messageId: message.message_id,
+          chatId: incomingChatId,
+          env: effectiveEnv,
+          workerOrigin,
+        })
+    ).catch((err: unknown) => {
+      console.error(
+        JSON.stringify({
+          event: "telegram_message_error",
+          error: err instanceof Error ? err.message : String(err),
+        }),
+      );
+    }),
   );
 
   return Response.json({ ok: true });

@@ -8,6 +8,24 @@ import type {
 export const HUB_SETTINGS_KV_KEY = "hub:settings";
 export const WIZARD_SESSION_KV_KEY = "hub:wizard";
 
+export const HUB_BOT_COMMANDS = [
+  { command: "panel", description: "🎛️ 打开可视化按钮总控面板（查日志/单跑/开关）" },
+  { command: "setup", description: "🧭 一站式配置向导（绑PAT/自动扫库纳管/设时区）" },
+  { command: "ai", description: "🤖 AI 自然语言改配置（也可直接发文字消息）" },
+  { command: "digest", description: "📊 立即拉取全部仓库最新结果生成 N合1 战报" },
+  { command: "explore", description: "🌟 浏览精选高星 Check-in Actions 推荐库" },
+  { command: "run", description: "⚡ 手动触发任务：/run <任务ID|all> [k=v]" },
+  { command: "logs", description: "📜 查看最近一次运行日志：/logs <任务ID> [行数]" },
+  { command: "export", description: "📤 导出全部任务 JSON 备份配置" },
+  { command: "help", description: "🤖 查看三模式配置与完整指令集" },
+];
+
+export function generateRandomHex(byteLength = 16): string {
+  const bytes = new Uint8Array(byteLength);
+  crypto.getRandomValues(bytes);
+  return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+}
+
 function toBase64(bytes: Uint8Array): string {
   let bin = "";
   for (let i = 0; i < bytes.byteLength; i++) {
@@ -95,25 +113,184 @@ export async function saveDynamicSettings(
   await env.STATE_KV.put(HUB_SETTINGS_KV_KEY, JSON.stringify(settings));
 }
 
+export interface BootstrapStatusInfo {
+  initialized: boolean;
+  hasBot: boolean;
+  hasOwner: boolean;
+  hasPat: boolean;
+  botUsername?: string;
+  needsBootstrap: boolean;
+  awaitingOwnerClaim: boolean;
+}
+
+export function computeBootstrapStatus(
+  rawEnv: AppEnv,
+  dyn: DynamicHubSettings,
+): BootstrapStatusInfo {
+  const hasBot = Boolean(rawEnv.TG_BOT_TOKEN || dyn.encryptedBotToken);
+  const hasOwner = Boolean(rawEnv.TG_CHAT_ID || dyn.ownerChatId);
+  const hasPat = Boolean(rawEnv.GITHUB_PAT || dyn.encryptedGithubPat);
+  const initialized = Boolean(dyn.initialized || (rawEnv.TG_BOT_TOKEN && rawEnv.TG_CHAT_ID));
+  return {
+    initialized,
+    hasBot,
+    hasOwner,
+    hasPat,
+    botUsername: dyn.botUsername,
+    needsBootstrap: !initialized && !hasOwner,
+    awaitingOwnerClaim:
+      !initialized &&
+      hasBot &&
+      !hasOwner &&
+      Boolean(dyn.pendingClaimCode) &&
+      (!dyn.pendingClaimExpiresAtMs || Date.now() < dyn.pendingClaimExpiresAtMs),
+  };
+}
+
 /**
  * Resolves effective runtime configuration by layering dynamic Telegram/Web settings
  * stored in KV (AES-256-GCM encrypted) on top of static Wrangler secrets/vars.
  */
 export async function resolveEffectiveEnv(env: AppEnv): Promise<AppEnv> {
   const dyn = await loadDynamicSettings(env);
-  const [kvPat, kvAiKey] = await Promise.all([
-    decryptSecretValue(env, dyn.encryptedGithubPat),
-    decryptSecretValue(env, dyn.encryptedAiApiKey),
+
+  const seedEnv: AppEnv = {
+    ...env,
+    TRIGGER_SECRET: env.TRIGGER_SECRET || dyn.bootstrapTriggerSecret,
+    TG_WEBHOOK_SECRET: env.TG_WEBHOOK_SECRET || dyn.bootstrapWebhookSecret,
+    TG_CHAT_ID: env.TG_CHAT_ID || dyn.ownerChatId,
+  };
+
+  const [kvBotToken, kvPat, kvAiKey] = await Promise.all([
+    env.TG_BOT_TOKEN ? Promise.resolve(undefined) : decryptSecretValue(seedEnv, dyn.encryptedBotToken),
+    decryptSecretValue(seedEnv, dyn.encryptedGithubPat),
+    decryptSecretValue(seedEnv, dyn.encryptedAiApiKey),
   ]);
 
   return {
-    ...env,
+    ...seedEnv,
+    TG_BOT_TOKEN: env.TG_BOT_TOKEN || kvBotToken,
     GITHUB_PAT: kvPat || env.GITHUB_PAT,
     DEFAULT_TIMEZONE: dyn.defaultTimezone || env.DEFAULT_TIMEZONE || "Asia/Shanghai",
     PAT_EXPIRES_AT: dyn.patExpiresAt !== undefined ? dyn.patExpiresAt : env.PAT_EXPIRES_AT,
     AI_API_KEY: kvAiKey || env.AI_API_KEY,
     AI_BASE_URL: dyn.aiBaseUrl || env.AI_BASE_URL,
     AI_MODEL: dyn.aiModel || env.AI_MODEL,
+  };
+}
+
+export interface BootstrapResult {
+  ok: boolean;
+  error?: string;
+  botUsername?: string;
+  claimUrl?: string;
+  triggerSecret?: string;
+}
+
+/**
+ * Zero-CLI first-run bootstrap: validates user's Telegram Bot token, auto-registers
+ * the webhook + `/` command menu, encrypts secrets into KV, and returns a one-time
+ * Telegram deep-link (`https://t.me/<bot>?start=claim_...`) so the user can claim
+ * ownership in 1 tap without ever looking up their numeric chat ID or running CLI scripts.
+ */
+export async function bootstrapHubInstance(params: {
+  rawEnv: AppEnv;
+  workerOrigin: string;
+  botToken: string;
+  customAdminKey?: string;
+  nowMs?: number;
+}): Promise<BootstrapResult> {
+  const nowMs = params.nowMs ?? Date.now();
+  const dyn = await loadDynamicSettings(params.rawEnv);
+  const status = computeBootstrapStatus(params.rawEnv, dyn);
+
+  if (status.initialized) {
+    return {
+      ok: false,
+      error: "实例已完成初始化并绑定管理员，无法重复执行初始化。",
+    };
+  }
+
+  const token = params.botToken.trim();
+  if (!/^\d{6,}:[A-Za-z0-9_-]{20,}$/.test(token)) {
+    return {
+      ok: false,
+      error: "Bot Token 格式不正确（应类似 123456789:AAH...，请从 @BotFather 复制）",
+    };
+  }
+
+  const tgBase = `https://api.telegram.org/bot${token}`;
+  const meResp = await fetch(`${tgBase}/getMe`);
+  if (!meResp.ok) {
+    await meResp.body?.cancel();
+    return { ok: false, error: `Telegram Bot Token 无效（HTTP ${meResp.status}）` };
+  }
+  const meJson = (await meResp.json()) as {
+    ok?: boolean;
+    result?: { username?: string };
+  };
+  const botUsername = meJson.result?.username;
+  if (!meJson.ok || !botUsername) {
+    return { ok: false, error: "未能获取 Bot 用户名，请确认 Token 是否有效" };
+  }
+
+  const triggerSecret =
+    params.customAdminKey?.trim() ||
+    params.rawEnv.TRIGGER_SECRET ||
+    generateRandomHex(20);
+  const webhookSecret =
+    params.rawEnv.TG_WEBHOOK_SECRET || generateRandomHex(20);
+  const claimCode = `claim_${generateRandomHex(12)}`;
+
+  const webhookUrl = `${params.workerOrigin.replace(/\/+$/, "")}/telegram/webhook`;
+  const whResp = await fetch(`${tgBase}/setWebhook`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      url: webhookUrl,
+      secret_token: webhookSecret,
+      allowed_updates: ["message", "callback_query"],
+      drop_pending_updates: true,
+    }),
+  });
+  const whJson = (await whResp.json()) as { ok?: boolean; description?: string };
+  if (!whResp.ok || !whJson.ok) {
+    return {
+      ok: false,
+      error: `注册 Telegram Webhook 失败：${whJson.description || `HTTP ${whResp.status}`}`,
+    };
+  }
+
+  const cmdResp = await fetch(`${tgBase}/setMyCommands`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ commands: HUB_BOT_COMMANDS }),
+  });
+  await cmdResp.body?.cancel();
+
+  const tempEnv: AppEnv = {
+    ...params.rawEnv,
+    TRIGGER_SECRET: triggerSecret,
+    TG_WEBHOOK_SECRET: webhookSecret,
+  };
+  const encryptedBotToken = await encryptSecretValue(tempEnv, token);
+
+  const nextDyn: DynamicHubSettings = {
+    ...dyn,
+    botUsername,
+    bootstrapTriggerSecret: params.rawEnv.TRIGGER_SECRET ? undefined : triggerSecret,
+    bootstrapWebhookSecret: params.rawEnv.TG_WEBHOOK_SECRET ? undefined : webhookSecret,
+    encryptedBotToken,
+    pendingClaimCode: claimCode,
+    pendingClaimExpiresAtMs: nowMs + 20 * 60_000,
+  };
+  await saveDynamicSettings(params.rawEnv, nextDyn);
+
+  return {
+    ok: true,
+    botUsername,
+    claimUrl: `https://t.me/${botUsername}?start=${claimCode}`,
+    triggerSecret,
   };
 }
 

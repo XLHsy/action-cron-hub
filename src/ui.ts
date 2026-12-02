@@ -164,6 +164,34 @@ export function renderWebAppHtml(): string {
 
     <!-- TAB 1: DASHBOARD -->
     <section id="viewDash">
+      <div id="bootstrapBox" class="auth-box hidden" style="max-width:540px;text-align:left;">
+        <h3 style="margin-bottom:6px;text-align:center;">🎉 零命令行 · 1 步激活你的专属管家</h3>
+        <p style="font-size:13px;color:var(--muted);margin-bottom:16px;text-align:center;">
+          检测到这是刚部署好的全新实例！只需粘贴你向 <a href="https://t.me/BotFather" target="_blank" rel="noopener">@BotFather</a> 申请的 Bot Token，即可自动注册 Webhook、菜单并生成专属 TG 认主链接：
+        </p>
+        <div style="display:flex;flex-direction:column;gap:12px;">
+          <div class="form-row">
+            <label>1. Telegram Bot Token（必填，来自 @BotFather）</label>
+            <input id="bootBotToken" type="password" class="input" placeholder="例如：123456789:AAHxxxxxxxxxxxxxxxxxxxxxxxx" />
+          </div>
+          <div class="form-row">
+            <label>2. 自定义网页管理密码（可选，留空自动生成随机密钥）</label>
+            <input id="bootAdminKey" type="text" class="input" placeholder="留空自动生成安全密钥..." />
+          </div>
+          <button id="bootSubmitBtn" class="btn primary" style="justify-content:center;padding:10px 14px;" onclick="runZeroCliBootstrap()">⚡ 一键激活 Bot 并生成 TG 认主链接</button>
+        </div>
+        <div id="bootClaimPanel" class="hidden" style="margin-top:16px;padding:14px;border-radius:12px;background:rgba(34,197,94,.1);border:1px solid rgba(34,197,94,.35);">
+          <div style="font-weight:700;color:#4ade80;margin-bottom:6px;">✅ Bot 激活成功！最后一步：点击下方按钮在 Telegram 认主</div>
+          <p style="font-size:12.5px;color:#cbd5e1;margin-bottom:12px;">
+            点击链接打开你的机器人 <b id="bootBotName"></b> 并点 <b>Start</b>，系统会自动绑定你为唯一管理员并立即弹出 <code>/setup</code> 扫库向导！
+          </p>
+          <div style="display:flex;flex-wrap:wrap;gap:8px;">
+            <a id="bootClaimLink" class="btn primary" href="#" target="_blank" rel="noopener">✈️ 打开 Telegram 点击 Start 认主</a>
+            <button class="btn" onclick="checkClaimedAndEnter()">🔄 我已点 Start，进入总控台</button>
+          </div>
+        </div>
+      </div>
+
       <div id="authGate" class="auth-box hidden">
         <h3 style="margin-bottom:8px;">🔒 解锁任务总控台</h3>
         <p style="font-size:13px;color:var(--muted);margin-bottom:16px;">
@@ -361,12 +389,65 @@ export function renderWebAppHtml(): string {
       initDashboardView();
     }
 
-    function initDashboardView() {
+    async function initDashboardView() {
+      try {
+        const bootResp = await fetch("/api/bootstrap/status");
+        if (bootResp.ok) {
+          const st = await bootResp.json();
+          if (st.needsBootstrap) {
+            document.getElementById("bootstrapBox").classList.remove("hidden");
+            document.getElementById("authGate").classList.add("hidden");
+            document.getElementById("dashContent").classList.add("hidden");
+            return;
+          }
+          document.getElementById("bootstrapBox").classList.add("hidden");
+        }
+      } catch {}
+
       if (!getKey()) {
         document.getElementById("authGate").classList.remove("hidden");
         document.getElementById("dashContent").classList.add("hidden");
       } else {
         loadDashboard(false);
+      }
+    }
+
+    async function runZeroCliBootstrap() {
+      const botToken = document.getElementById("bootBotToken").value.trim();
+      const adminKey = document.getElementById("bootAdminKey").value.trim();
+      if (!botToken) return showToast("请先粘贴从 @BotFather 获取的 Bot Token");
+      const btn = document.getElementById("bootSubmitBtn");
+      btn.disabled = true;
+      btn.textContent = "⏳ 正在校验 Token 并自动注册 Webhook...";
+      try {
+        const resp = await fetch("/api/bootstrap", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ botToken, adminKey }),
+        });
+        const data = await resp.json();
+        if (!resp.ok || !data.ok) throw new Error(data.error || ("HTTP " + resp.status));
+        if (data.triggerSecret) localStorage.setItem(STORAGE_KEY, data.triggerSecret);
+        document.getElementById("bootBotName").textContent = "@" + data.botUsername;
+        document.getElementById("bootClaimLink").href = data.claimUrl;
+        document.getElementById("bootClaimPanel").classList.remove("hidden");
+        showToast("✅ Webhook 与菜单已自动绑定！请点击绿色按钮去 TG 认主");
+      } catch (e) {
+        showToast("❌ " + e.message);
+      } finally {
+        btn.disabled = false;
+        btn.textContent = "⚡ 一键激活 Bot 并生成 TG 认主链接";
+      }
+    }
+
+    async function checkClaimedAndEnter() {
+      const resp = await fetch("/api/bootstrap/status").then(r => r.json());
+      if (resp.initialized) {
+        document.getElementById("bootstrapBox").classList.add("hidden");
+        loadDashboard(false);
+        showToast("🎉 认主成功，欢迎进入总控台！");
+      } else {
+        showToast("⏳ 尚未检测到认主，请先点击绿色链接在 Telegram 点 Start");
       }
     }
 

@@ -122,6 +122,10 @@ export type AppEnv = Pick<Env, "STATE_KV"> & {
   DEFAULT_TIMEZONE?: string;
   LOG_TAIL_LINES?: string;
   PAT_EXPIRES_AT?: string;
+  /** Set to `"guide"` to run as a public zero-trust Telegram onboarding concierge bot. */
+  BOT_MODE?: string;
+  /** Public GitHub repository URL used in Deploy to Cloudflare & Guide Bot buttons. */
+  PUBLIC_REPO_URL?: string;
 } & RuntimeSecrets;
 
 export interface StoredEncryptedSecret {
@@ -130,6 +134,14 @@ export interface StoredEncryptedSecret {
 }
 
 export interface DynamicHubSettings {
+  initialized?: boolean;
+  ownerChatId?: string;
+  botUsername?: string;
+  bootstrapTriggerSecret?: string;
+  bootstrapWebhookSecret?: string;
+  encryptedBotToken?: StoredEncryptedSecret;
+  pendingClaimCode?: string;
+  pendingClaimExpiresAtMs?: number;
   encryptedGithubPat?: StoredEncryptedSecret;
   githubLogin?: string;
   defaultTimezone?: string;
