@@ -1,8 +1,14 @@
 # action-cron-hub
 
-**A zero-cost Cloudflare Worker scheduler and control hub for GitHub Actions cron jobs: timezone-aware `workflow_dispatch`, missed-run redelivery, failed-job auto-retry, N-in-1 Telegram digests, AI natural-language configuration, 60-day keepalive, and a curated Check-in Actions Marketplace.**
-
 [简体中文](./README.md) | [English](./README.en.md)
+
+GitHub scheduled workflows run late or get dropped. Public repos with no activity for 60 days get disabled altogether.
+
+This Worker calls `workflow_dispatch` on time, bypassing the `schedule` queue.
+Once the repositories you're watching finish, you get a single Telegram message: how many succeeded, which ones failed, and a button to rerun the failed ones.
+
+Built for people who already have workflows and just don't want to rely on `schedule` anymore.
+It does not bypass GitHub's usage limits.
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
 [![Cloudflare Workers](https://img.shields.io/badge/Cloudflare_Workers-100%25_Free_Tier-F38020?logo=cloudflare&logoColor=white)](https://workers.cloudflare.com/)
@@ -21,7 +27,9 @@
 
 ---
 
-## Quick Start (Pick Any Method)
+## Deploy
+
+Set a passphrase at deploy time, then paste a PAT. The PAT only needs `Actions: Read and write`.
 
 ### Option 1: One-Prompt Setup via AI Agent (Recommended)
 

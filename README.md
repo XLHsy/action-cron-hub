@@ -1,8 +1,14 @@
 # action-cron-hub
 
-**专治 GitHub Actions 定时任务「高峰期延迟、静默丢单、60 天被停用、通知刷屏、手机难查日志」的零成本 Cloudflare Worker 管家。**
-
 [简体中文](./README.md) | [English](./README.en.md)
+
+GitHub 的定时任务会晚、会丢。公开仓库 60 天没动静，还会被关掉。
+
+这个 Worker 到点直接调用 `workflow_dispatch`，不进那条队列。
+你要盯的几个仓库跑完，Telegram 里只来一条：成了几个，挂了哪个，挂的可以点重跑。
+
+适合已经有 workflow、只是不想再靠 `schedule` 的人。
+不会替你绕过 GitHub 的使用限制。
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
 [![Cloudflare Workers](https://img.shields.io/badge/Cloudflare_Workers-100%25_Free_Tier-F38020?logo=cloudflare&logoColor=white)](https://workers.cloudflare.com/)
@@ -21,7 +27,9 @@
 
 ---
 
-## 快速上手（任选一种）
+## 部署
+
+部署时设一把口令，再填 PAT。PAT 只需要 Actions 读写。
 
 ### 方式一：发给 AI Agent 一句话全自动部署（推荐）
 
