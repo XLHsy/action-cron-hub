@@ -40,6 +40,8 @@ describe("Zero-CLI Bootstrap (Web-First & TG-First), Batch Import & Public Guide
     const rawEnv: AppEnv = {
       STATE_KV: kv,
       DEFAULT_TIMEZONE: "Asia/Shanghai",
+      SETUP_TOKEN: "setup_test_token",
+      ENC_KEY: "test_enc_key_0123456789abcdef0123456789abcdef",
     };
 
     vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
@@ -60,6 +62,7 @@ describe("Zero-CLI Bootstrap (Web-First & TG-First), Batch Import & Public Guide
     const boot = await bootstrapHubInstance({
       rawEnv,
       workerOrigin: "https://web-first.example.workers.dev",
+      setupToken: "setup_test_token",
       githubPat: "github_pat_11AAABBBCCCDDD1234567890_valid",
     });
     expect(boot.ok).toBe(true);
@@ -148,6 +151,8 @@ describe("Zero-CLI Bootstrap (Web-First & TG-First), Batch Import & Public Guide
     const rawEnv: AppEnv = {
       STATE_KV: kv,
       DEFAULT_TIMEZONE: "Asia/Shanghai",
+      SETUP_TOKEN: "setup_test_token",
+      ENC_KEY: "test_enc_key_0123456789abcdef0123456789abcdef",
     };
 
     vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
@@ -186,6 +191,7 @@ describe("Zero-CLI Bootstrap (Web-First & TG-First), Batch Import & Public Guide
     const boot = await bootstrapHubInstance({
       rawEnv,
       workerOrigin: "https://my-hub.example.workers.dev",
+      setupToken: "setup_test_token",
       botToken: "123456789:AAHdemoTokenValueWithEnoughCharacters12345",
     });
     expect(boot.ok).toBe(true);
@@ -219,6 +225,7 @@ describe("Zero-CLI Bootstrap (Web-First & TG-First), Batch Import & Public Guide
     const repeatBoot = await bootstrapHubInstance({
       rawEnv,
       workerOrigin: "https://my-hub.example.workers.dev",
+      setupToken: "setup_test_token",
       botToken: "999999999:AAHattackerTokenAttemptWithEnoughChars999",
     });
     expect(repeatBoot.ok).toBe(false);

@@ -8,7 +8,7 @@ import {
   saveHubState,
 } from "./config";
 import { formatLocalDateTime } from "./cron";
-import { verifySecretToken } from "./crypto";
+import { isSensitiveSecretInput, verifySecretToken } from "./crypto";
 import {
   discoverUserWorkflows,
   fetchRunLogTail,
@@ -885,21 +885,31 @@ export async function processTelegramCallback(
     return;
   }
 
-  if (data === "wiz:scan") {
+  if (data === "wiz:scan" || data.startsWith("wiz:scan:")) {
     if (!env.GITHUB_PAT) {
       await answerCallbackToast(env, cb.id, "请先完成第 1 步：绑定 GitHub PAT", true);
       return;
     }
-    await answerCallbackToast(env, cb.id, "🔍 正在扫描你 GitHub 账号下的工作流...");
+    const parsedPage = data.startsWith("wiz:scan:") ? Number(data.slice(9)) : 1;
+    const page = Number.isFinite(parsedPage) && parsedPage >= 1 ? Math.floor(parsedPage) : 1;
+    await answerCallbackToast(
+      env,
+      cb.id,
+      page > 1 ? `🔍 正在扫描第 ${page} 页仓库...` : "🔍 正在扫描你 GitHub 账号下的工作流...",
+    );
     const managedKeys = new Set(config.jobs.map((j) => `${j.repo}#${j.workflow}`));
-    const candidates = await discoverUserWorkflows({
+    const scan = await discoverUserWorkflows({
       pat: env.GITHUB_PAT,
       managedKeys,
-      maxRepos: 12,
+      page,
+      perPage: 12,
     });
+    const candidates = scan.candidates;
 
     const session = await loadWizardSession(env);
     session.scanCandidates = candidates;
+    session.scanPage = scan.page;
+    session.scanHasMore = scan.hasMore;
     await saveWizardSession(env, session);
 
     const unmanaged = candidates.filter((c) => !c.alreadyManaged);
@@ -930,26 +940,39 @@ export async function processTelegramCallback(
       };
     });
 
+    const pageRow: TelegramInlineKeyboardButton[] = [];
+    if (scan.page > 1) {
+      pageRow.push({ text: `⬅️ 上一页 (第 ${scan.page - 1} 页)`, callback_data: `wiz:scan:${scan.page - 1}` });
+    }
+    if (scan.hasMore && scan.nextPage) {
+      pageRow.push({ text: `➡️ 下一页仓库 (第 ${scan.nextPage} 页)`, callback_data: `wiz:scan:${scan.nextPage}` });
+    }
+
+    const pageTag = scan.page > 1 || scan.hasMore ? `（第 ${scan.page} 页，扫描 ${scan.scannedRepos} 个仓库）` : "";
+
     await editOrSendTelegramPanel({
       env,
       chatId,
       messageId,
       html: [
-        `🔍 <b>GitHub 仓库自动扫描结果</b>`,
-        `共在你最近活跃的仓库中发现 <b>${candidates.length}</b> 个 Actions 工作流（<b>${unmanaged.length}</b> 个尚未纳管）：`,
+        `🔍 <b>GitHub 仓库自动扫描结果</b>${pageTag}`,
+        `本页发现 <b>${candidates.length}</b> 个 Actions 工作流（<b>${unmanaged.length}</b> 个尚未纳管）：`,
         "",
         batchTargets.length > 0
-          ? `🚀 点顶部 <b>「⚡ 一键全部按 08:30 纳管」</b> 可一次导入全部 ${batchTargets.length} 个任务（已自动排除 CI/构建脚本）；也可在下方单独点选：`
+          ? `🚀 点顶部 <b>「⚡ 一键全部按 08:30 纳管」</b> 可一次导入本页全部 ${batchTargets.length} 个任务（已自动排除 CI/构建脚本）；也可在下方单独点选：`
           : candidates.length > 0
-            ? `✅ 扫描到的日常任务已全部纳管！你也可以点击下方任意仓库单独修改时间：`
-            : `ℹ️ 未扫描到包含 <code>.github/workflows/*.yml</code> 的仓库，请确认 PAT 已授权对应仓库。`,
+            ? `✅ 本页扫描到的日常任务已全部纳管！你也可以点击下方任意仓库单独修改时间：`
+            : scan.page > 1
+              ? `ℹ️ 本页仓库未包含 <code>.github/workflows/*.yml</code>，可翻看上一页或下一页。`
+              : `ℹ️ 未扫描到包含 <code>.github/workflows/*.yml</code> 的仓库，请确认 PAT 已授权对应仓库。`,
       ].join("\n"),
       replyMarkup: {
         inline_keyboard: [
           ...batchRows,
           ...chunkButtons(buttons, 1),
+          ...(pageRow.length > 0 ? [pageRow] : []),
           [
-            { text: "🔄 重新扫描", callback_data: "wiz:scan" },
+            { text: "🔄 重新扫描", callback_data: `wiz:scan:${scan.page}` },
             { text: "⬅️ 返回配置向导", callback_data: "wiz:home" },
           ],
         ],
@@ -1575,13 +1598,17 @@ export async function processTelegramCallback(
   }
 
   if (data === "act:keepalive") {
-    await answerCallbackToast(env, cb.id, "🛡️ 正在巡检全部工作流活跃状态...");
+    await answerCallbackToast(env, cb.id, "🛡️ 正在巡检工作流活跃状态...");
     const sweep = await runKeepAliveSweep(env, config, nowMs);
     const rescuedNames = sweep.rescued.map((r) => `<code>${escapeHtml(r.repo)}</code>`).join(", ");
+    const extras: string[] = [];
+    if (sweep.failedCount > 0) extras.push(`${sweep.failedCount} 个检查失败`);
+    if (sweep.remainingCount > 0) extras.push(`剩余 ${sweep.remainingCount} 个将在后续分批巡检`);
+    const extraText = extras.length > 0 ? `\n（${extras.join("；")}）` : "";
     const html =
       sweep.rescued.length > 0
-        ? `🛡️ <b>60 天防休眠巡检完成</b>\n共检查 <b>${sweep.checkedCount}</b> 个工作流，已自动唤醒：${rescuedNames}`
-        : `🛡️ <b>60 天防休眠巡检完成</b>\n共检查 <b>${sweep.checkedCount}</b> 个工作流，全部处于 <code>active</code> 活跃状态，无休眠风险！`;
+        ? `🛡️ <b>60 天防休眠巡检完成</b>\n本批检查 <b>${sweep.checkedCount}/${sweep.totalTargets}</b> 个工作流，已自动唤醒：${rescuedNames}${extraText}`
+        : `🛡️ <b>60 天防休眠巡检完成</b>\n本批检查 <b>${sweep.checkedCount}/${sweep.totalTargets}</b> 个工作流，已检工作流均处于活跃状态${extraText}`;
 
     await editOrSendTelegramPanel({
       env,
@@ -1652,7 +1679,16 @@ async function handleConversationalInput(params: {
     }
 
     const dyn = await loadDynamicSettings(env);
-    dyn.encryptedGithubPat = await encryptSecretValue(env, candidatePat);
+    try {
+      dyn.encryptedGithubPat = await encryptSecretValue(env, candidatePat);
+    } catch (err) {
+      await sendTelegramHtml(
+        env,
+        `❌ ${escapeHtml(err instanceof Error ? err.message : String(err))}`,
+        chatId,
+      );
+      return;
+    }
     dyn.githubLogin = check.login;
     await saveDynamicSettings(env, dyn);
 
@@ -1681,7 +1717,16 @@ async function handleConversationalInput(params: {
     const apiKey = text.trim();
     const preset = session.aiProviderPreset ?? AI_PROVIDER_PRESETS.deepseek!;
     const dyn = await loadDynamicSettings(env);
-    dyn.encryptedAiApiKey = await encryptSecretValue(env, apiKey);
+    try {
+      dyn.encryptedAiApiKey = await encryptSecretValue(env, apiKey);
+    } catch (err) {
+      await sendTelegramHtml(
+        env,
+        `❌ ${escapeHtml(err instanceof Error ? err.message : String(err))}`,
+        chatId,
+      );
+      return;
+    }
     dyn.aiBaseUrl = preset.baseUrl;
     dyn.aiModel = preset.model;
     await saveDynamicSettings(env, dyn);
@@ -1770,7 +1815,24 @@ async function handleConversationalInput(params: {
     return;
   }
 
-  // 6. Default Free-Text Message -> AI Natural-Language Configuration Assistant!
+  // 6. Guard against secrets pasted after a wizard session expired (never forward to an external LLM!)
+  if (isSensitiveSecretInput(text)) {
+    await deleteTelegramMessage(env, chatId, messageId);
+    await sendTelegramHtml(
+      env,
+      [
+        "🛡️ <b>检测到疑似密钥消息，已自动删除并拦截！</b>",
+        "",
+        "当前配置向导会话已过期或未处于绑定步骤，为防止密钥被发送到 AI 模型，已自动销毁原消息。",
+        "如需绑定或更新 GitHub PAT / AI 密钥，请先点下方进入配置向导：",
+      ].join("\n"),
+      chatId,
+      { inline_keyboard: [[{ text: "🧭 打开 /setup 配置向导", callback_data: "wiz:home" }]] },
+    );
+    return;
+  }
+
+  // 7. Default Free-Text Message -> AI Natural-Language Configuration Assistant!
   const plan = await planConfigFromNaturalLanguage(text, env);
   session.pendingAiPlan = plan;
   await saveWizardSession(env, session);
@@ -2082,10 +2144,14 @@ export async function processTelegramCommand(
     }
     const sweep = await runKeepAliveSweep(env, config, nowMs);
     const rescuedNames = sweep.rescued.map((r) => `<code>${escapeHtml(r.repo)}</code>`).join(", ");
+    const extras: string[] = [];
+    if (sweep.failedCount > 0) extras.push(`${sweep.failedCount} 个检查失败`);
+    if (sweep.remainingCount > 0) extras.push(`剩余 ${sweep.remainingCount} 个可再次执行 /keepalive 或等待自动分批巡检`);
+    const extraText = extras.length > 0 ? `\n（${extras.join("；")}）` : "";
     const msg =
       sweep.rescued.length > 0
-        ? `🛡️ 保活巡检完成（共检查 ${sweep.checkedCount} 个工作流），已自动重新激活：${rescuedNames}`
-        : `🛡️ 保活巡检完成：共检查 <b>${sweep.checkedCount}</b> 个工作流，全部处于活跃状态。`;
+        ? `🛡️ 保活巡检完成（本批检查 ${sweep.checkedCount}/${sweep.totalTargets} 个工作流），已自动重新激活：${rescuedNames}${extraText}`
+        : `🛡️ 保活巡检完成：本批检查 <b>${sweep.checkedCount}/${sweep.totalTargets}</b> 个工作流，均处于活跃状态。${extraText}`;
     await sendTelegramHtml(env, msg, chatId);
     return;
   }
@@ -2155,6 +2221,7 @@ export async function handleTelegramWebhook(
       dyn.initialized = true;
       dyn.pendingClaimCode = undefined;
       dyn.pendingClaimExpiresAtMs = undefined;
+      dyn.setupToken = undefined;
       await saveDynamicSettings(rawEnv, dyn);
 
       const claimedEnv: AppEnv = { ...effectiveEnv, TG_CHAT_ID: incomingChatId };

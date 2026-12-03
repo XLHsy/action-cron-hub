@@ -86,6 +86,11 @@ export async function loadHubState(env: AppEnv): Promise<HubPersistedState> {
     activeBatches: Array.isArray(stored.activeBatches) ? stored.activeBatches : [],
     latestRuns: stored.latestRuns ?? {},
     lastKeepAliveAt: stored.lastKeepAliveAt,
+    keepAliveCursor:
+      typeof stored.keepAliveCursor === "number" && stored.keepAliveCursor >= 0
+        ? Math.floor(stored.keepAliveCursor)
+        : undefined,
+    lastMissingPatAlertAt: stored.lastMissingPatAlertAt,
   };
 }
 

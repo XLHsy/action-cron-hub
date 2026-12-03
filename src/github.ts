@@ -4,9 +4,10 @@ import type {
   GitHubWorkflowJob,
   GitHubWorkflowRun,
 } from "./types";
+import { APP_VERSION } from "./version";
 
 const GITHUB_API_BASE = "https://api.github.com";
-const USER_AGENT = "action-cron-hub/1.1";
+const USER_AGENT = `action-cron-hub/${APP_VERSION}`;
 const DEFAULT_MAX_LOG_BYTES = 65_536; // 64 KB sliding tail window to protect 128 MB Worker memory limit
 
 export function parseRepoSlug(repo: string): { owner: string; name: string } {
@@ -91,6 +92,10 @@ const RUNNER_NOISE_PREFIXES = [
   "[command]",
   "##[command]",
   "Current runner version:",
+  "Prepare all required actions",
+  "Getting action download info",
+  "Download action repository ",
+  "Temporarily overriding HOME=",
   "Adding repository directory to the temporary git global config",
   "Deleting the contents of '/home/runner/work/",
   "(Use `node --trace-deprecation",
@@ -246,39 +251,73 @@ export async function dispatchWorkflow(params: {
   };
 }
 
+/**
+ * GitHub `created_at` has 1-second precision and comes from a different clock than the
+ * Worker, so a run created by our dispatch may appear to be up to ~1s "before" it.
+ * Kept deliberately tiny so an older run (e.g. one triggered by `schedule` or a manual
+ * click right before us) can never be mistaken for ours.
+ */
+export const DISPATCH_CLOCK_SKEW_MS = 2_000;
+
+/**
+ * Result of looking up the run created by our `workflow_dispatch`:
+ * - `found`: a run that is definitely ours.
+ * - `none`:  GitHub answered successfully and there is no matching run yet.
+ * - `error`: the lookup itself failed (5xx / rate limit / network) — callers must NOT
+ *            treat this as "missing", otherwise they would re-dispatch and double-run.
+ */
+export type RunLookupResult =
+  | { kind: "found"; run: GitHubWorkflowRun }
+  | { kind: "none" }
+  | { kind: "error"; status: number };
+
 export async function findMatchingWorkflowRun(params: {
   pat: string;
   repo: string;
   workflow: string;
   ref: string;
   dispatchedAtIso: string;
-}): Promise<GitHubWorkflowRun | null> {
+  /** Run IDs already attributed to other tracked items (never match them twice). */
+  excludeRunIds?: ReadonlySet<number>;
+}): Promise<RunLookupResult> {
   const { owner, name } = parseRepoSlug(params.repo);
-  const sinceMs = Math.max(0, Date.parse(params.dispatchedAtIso) - 20_000);
+  const dispatchedMs = Date.parse(params.dispatchedAtIso);
+  const sinceMs = Math.max(0, dispatchedMs - DISPATCH_CLOCK_SKEW_MS);
   const sinceIso = new Date(sinceMs).toISOString().replace(/\.\d{3}Z$/, "Z");
 
   const url =
     `${GITHUB_API_BASE}/repos/${owner}/${name}/actions/workflows/${encodeURIComponent(params.workflow)}/runs` +
-    `?per_page=10&created=${encodeURIComponent(`>=${sinceIso}`)}`;
+    `?per_page=20&event=workflow_dispatch&created=${encodeURIComponent(`>=${sinceIso}`)}`;
 
-  const resp = await fetch(url, {
-    headers: buildGitHubHeaders(params.pat),
-  });
+  let resp: Response;
+  try {
+    resp = await fetch(url, { headers: buildGitHubHeaders(params.pat) });
+  } catch {
+    return { kind: "error", status: 0 };
+  }
 
   if (!resp.ok) {
     await resp.body?.cancel();
-    return null;
+    return { kind: "error", status: resp.status };
   }
 
   const data = (await resp.json()) as { workflow_runs?: GitHubWorkflowRun[] };
-  const runs = data.workflow_runs ?? [];
-
-  const matched = runs.find(
+  const candidates = (data.workflow_runs ?? []).filter(
     (run) =>
+      run.event === "workflow_dispatch" &&
       (!run.head_branch || run.head_branch === params.ref) &&
-      Date.parse(run.created_at) >= sinceMs,
+      Date.parse(run.created_at) >= sinceMs &&
+      !params.excludeRunIds?.has(run.id),
   );
-  return matched ?? runs[0] ?? null;
+
+  if (candidates.length === 0) {
+    return { kind: "none" };
+  }
+
+  // GitHub lists newest first; take the OLDEST qualifying run so that back-to-back
+  // dispatches of the same workflow are attributed in order.
+  candidates.sort((a, b) => Date.parse(a.created_at) - Date.parse(b.created_at) || a.id - b.id);
+  return { kind: "found", run: candidates[0]! };
 }
 
 export async function getLatestWorkflowRun(params: {
@@ -411,13 +450,27 @@ export async function ensureWorkflowActive(params: {
   workflow: string;
   previousState: string;
   reEnabled: boolean;
+  failed: boolean;
+  subrequestsUsed: number;
 }> {
   const { owner, name } = parseRepoSlug(params.repo);
   const baseUrl = `${GITHUB_API_BASE}/repos/${owner}/${name}/actions/workflows/${encodeURIComponent(params.workflow)}`;
 
-  const infoResp = await fetch(baseUrl, {
-    headers: buildGitHubHeaders(params.pat),
-  });
+  let infoResp: Response;
+  try {
+    infoResp = await fetch(baseUrl, {
+      headers: buildGitHubHeaders(params.pat),
+    });
+  } catch {
+    return {
+      repo: params.repo,
+      workflow: params.workflow,
+      previousState: "network_error",
+      reEnabled: false,
+      failed: true,
+      subrequestsUsed: 1,
+    };
+  }
   if (!infoResp.ok) {
     await infoResp.body?.cancel();
     return {
@@ -425,6 +478,8 @@ export async function ensureWorkflowActive(params: {
       workflow: params.workflow,
       previousState: `http_${infoResp.status}`,
       reEnabled: false,
+      failed: true,
+      subrequestsUsed: 1,
     };
   }
 
@@ -435,20 +490,37 @@ export async function ensureWorkflowActive(params: {
       workflow: params.workflow,
       previousState: info.state,
       reEnabled: false,
+      failed: false,
+      subrequestsUsed: 1,
     };
   }
 
-  const enableResp = await fetch(`${baseUrl}/enable`, {
-    method: "PUT",
-    headers: buildGitHubHeaders(params.pat),
-  });
+  let enableResp: Response;
+  try {
+    enableResp = await fetch(`${baseUrl}/enable`, {
+      method: "PUT",
+      headers: buildGitHubHeaders(params.pat),
+    });
+  } catch {
+    return {
+      repo: params.repo,
+      workflow: params.workflow,
+      previousState: info.state,
+      reEnabled: false,
+      failed: true,
+      subrequestsUsed: 2,
+    };
+  }
   await enableResp.body?.cancel();
 
+  const ok = enableResp.status === 204;
   return {
     repo: params.repo,
     workflow: params.workflow,
     previousState: info.state,
-    reEnabled: enableResp.status === 204,
+    reEnabled: ok,
+    failed: !ok,
+    subrequestsUsed: 2,
   };
 }
 
@@ -475,24 +547,49 @@ export async function verifyGitHubPat(
   return { ok: false, error: `HTTP ${repoProbe.status} ${detail}`.trim() };
 }
 
+export interface DiscoverWorkflowsResult {
+  candidates: DiscoveredWorkflowCandidate[];
+  page: number;
+  perPage: number;
+  scannedRepos: number;
+  hasMore: boolean;
+  nextPage: number | null;
+}
+
 /**
- * Scans the authenticated user's most recently updated repositories for GitHub Actions
- * workflows so new users can import repositories in 1 tap inside Telegram!
+ * Scans one page of the authenticated user's repositories (sorted by most recently updated)
+ * for GitHub Actions workflows. Capped at `perPage <= 18` so each page stays well below
+ * Cloudflare Workers Free plan's 50-subrequest limit (`1 + perPage <= 19` fetches).
  */
 export async function discoverUserWorkflows(params: {
   pat: string;
   managedKeys: Set<string>;
+  page?: number;
+  perPage?: number;
+  /** Alias for `perPage` kept for backward compatibility. */
   maxRepos?: number;
-}): Promise<DiscoveredWorkflowCandidate[]> {
-  const maxRepos = Math.min(Math.max(params.maxRepos ?? 12, 1), 18);
-  const reposUrl = `${GITHUB_API_BASE}/user/repos?per_page=${maxRepos}&sort=updated&affiliation=owner`;
+}): Promise<DiscoverWorkflowsResult> {
+  const page = Math.max(1, Math.floor(params.page ?? 1));
+  const perPage = Math.min(Math.max(Math.floor(params.perPage ?? params.maxRepos ?? 12), 1), 18);
+  const reposUrl = `${GITHUB_API_BASE}/user/repos?per_page=${perPage}&page=${page}&sort=updated&affiliation=owner`;
   const reposResp = await fetch(reposUrl, {
     headers: buildGitHubHeaders(params.pat),
   });
   if (!reposResp.ok) {
     await reposResp.body?.cancel();
-    return [];
+    return {
+      candidates: [],
+      page,
+      perPage,
+      scannedRepos: 0,
+      hasMore: false,
+      nextPage: null,
+    };
   }
+
+  const linkHeader = reposResp.headers.get("Link") ?? "";
+  const hasLinkHeader = linkHeader.length > 0;
+  const hasLinkNext = /<[^>]+>;\s*rel="next"/i.test(linkHeader);
 
   const repos = (await reposResp.json()) as Array<{
     full_name: string;
@@ -500,12 +597,19 @@ export async function discoverUserWorkflows(params: {
     default_branch?: string;
   }>;
 
+  const hasMore = hasLinkHeader ? hasLinkNext : repos.length >= perPage;
+
   const candidates: DiscoveredWorkflowCandidate[] = [];
   for (const r of repos) {
     const wfUrl = `${GITHUB_API_BASE}/repos/${r.full_name}/actions/workflows?per_page=10`;
-    const wfResp = await fetch(wfUrl, {
-      headers: buildGitHubHeaders(params.pat),
-    });
+    let wfResp: Response;
+    try {
+      wfResp = await fetch(wfUrl, {
+        headers: buildGitHubHeaders(params.pat),
+      });
+    } catch {
+      continue;
+    }
     if (!wfResp.ok) {
       await wfResp.body?.cancel();
       continue;
@@ -533,5 +637,12 @@ export async function discoverUserWorkflows(params: {
     }
   }
 
-  return candidates;
+  return {
+    candidates,
+    page,
+    perPage,
+    scannedRepos: repos.length,
+    hasMore,
+    nextPage: hasMore ? page + 1 : null,
+  };
 }

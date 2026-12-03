@@ -33,9 +33,11 @@
 
 ### 方式二：3 步网页一键部署（无需本地安装任何工具）
 
-1. **点击一键部署**：点击上方 **`Deploy to Cloudflare`** 按钮（登录 GitHub 与 Cloudflare 后自动克隆仓库、自动创建 `STATE_KV` 并上线）。  
+1. **点击一键部署**：点击上方 **`Deploy to Cloudflare`** 按钮（登录 GitHub 与 Cloudflare 后自动克隆仓库；`wrangler.jsonc` 中的 `STATE_KV` 不写 `id`，部署时由 Cloudflare 自动创建并绑定）。  
    *（也可先点开 Telegram 引导助手 [**`@actioncronbot`**](https://t.me/actioncronbot) 逛精选签到库、转换 Cron 或做部署后网址体检。）*
 2. **同页填入密钥**：用浏览器打开刚部署好的 `https://action-cron-hub.<你的子域>.workers.dev`：
+   - 在 Cloudflare 控制台 → Workers → `action-cron-hub` → **Settings → Variables and Secrets** 添加类型为 **Secret** 的 `ENC_KEY`（任意 32 位随机字符，独立保存于 Wrangler Secret，不进 KV）；
+   - 填 **初始化令牌**（防止他人抢先初始化）：在同处添加 `SETUP_TOKEN` Secret 自定义，或在 Workers → **Logs** 中查找首次点击激活后打印的 `setup_token` 日志；
    - 贴入 **GitHub Fine-grained PAT**（仅需勾选 `Actions: Read and write`）；
    - **Telegram Bot Token 可同时填入，也可直接留空跳过**（不填可直接用网页总控台，后续随时可在面板内补绑；若只填 Bot Token 也可全程在 Telegram `/setup` 内完成配置）。
 3. **复选框一键批量纳管**：点击激活后，当页自动扫描出你账号下的全部工作流（自动排除 CI/构建脚本并默认勾选日常任务），点一下 **「🚀 一键批量纳管」** 即可一次导入全部仓库！
@@ -53,12 +55,12 @@ cd action-cron-hub
 npm install
 
 npx wrangler login
-npx wrangler kv namespace create STATE_KV
 ```
-将输出的 `id` 填入 [`wrangler.jsonc`](./wrangler.jsonc) 的 `kv_namespaces[0].id` 中。
+无需手动创建 KV：[`wrangler.jsonc`](./wrangler.jsonc) 中 `STATE_KV` 未填写 `id`，首次 `npm run deploy` 时 Wrangler 会自动创建并绑定，之后的部署复用同一个命名空间。
 
 #### 3. 配置 Secrets 并部署
 ```bash
+npx wrangler secret put ENC_KEY
 npx wrangler secret put GITHUB_PAT
 npx wrangler secret put TRIGGER_SECRET
 # 如需启用 Telegram 机器人通知与交互面板，额外配置：

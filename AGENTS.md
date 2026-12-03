@@ -29,12 +29,8 @@ npx wrangler whoami
 ```
 - If not logged in, run `npx wrangler login` so the user can authorize Cloudflare in their browser.
 
-### Step 2: Provision Cloudflare Workers KV
-Run:
-```bash
-npx wrangler kv namespace create STATE_KV
-```
-Copy the returned 32-character hex `id` and replace `"00000000000000000000000000000000"` in `wrangler.jsonc` (`kv_namespaces[0].id`).
+### Step 2: Cloudflare Workers KV (automatic)
+`STATE_KV` in `wrangler.jsonc` intentionally has **no `id`**: `npm run deploy` (Wrangler 4.x) auto-provisions the namespace on first deploy and reuses it afterwards. Do **not** add a real namespace ID to the committed file.
 
 ### Step 3: Collect Minimal User Input
 Ask the user **only** for:
@@ -49,7 +45,14 @@ Ask the user **only** for:
    npm run deploy
    ```
    Note the deployed URL `https://action-cron-hub.<subdomain>.workers.dev`.
-2. Call `POST /api/bootstrap` with `{ githubPat, botToken }` (passing whichever credentials the user provided):
+2. Generate a dedicated encryption key (`ENC_KEY`) and one-time setup token (`SETUP_TOKEN`), and store both as Wrangler secrets (bootstrap refuses to store secrets in KV without them):
+   ```bash
+   export ENC_KEY="$(node -e 'console.log(require("crypto").randomBytes(24).toString("hex"))')"
+   printf '%s' "$ENC_KEY" | npx wrangler secret put ENC_KEY
+   export SETUP_TOKEN="setup_$(node -e 'console.log(require("crypto").randomBytes(16).toString("hex"))')"
+   printf '%s' "$SETUP_TOKEN" | npx wrangler secret put SETUP_TOKEN
+   ```
+3. Call `POST /api/bootstrap` with `{ setupToken, githubPat, botToken }` (passing whichever credentials the user provided):
    ```bash
    node -e '
    (async () => {
@@ -57,6 +60,7 @@ Ask the user **only** for:
        method: "POST",
        headers: { "Content-Type": "application/json" },
        body: JSON.stringify({
+         setupToken: process.env.SETUP_TOKEN,
          githubPat: process.env.GITHUB_PAT || "",
          botToken: process.env.TG_BOT_TOKEN || ""
        })
@@ -65,14 +69,15 @@ Ask the user **only** for:
    })();
    '
    ```
-3. Using the returned `triggerSecret`, call `GET <WORKER_URL>/api/discover` (`Authorization: Bearer <triggerSecret>`) to list the user's GitHub workflows, confirm with the user which repositories and schedule they want, and batch-import them in 1 call via `POST <WORKER_URL>/api/jobs/batch` (`{ jobs: [...] }`)!
-4. Give the user:
+4. Using the returned `triggerSecret`, call `GET <WORKER_URL>/api/discover` (`Authorization: Bearer <triggerSecret>`) to list the user's GitHub workflows, confirm with the user which repositories and schedule they want, and batch-import them in 1 call via `POST <WORKER_URL>/api/jobs/batch` (`{ jobs: [...] }`)!
+5. Give the user:
    - Direct auto-unlock Web Console link: `<WORKER_URL>/#key=<triggerSecret>`
    - *(If `claimUrl` was returned)* Telegram 1-click owner claim link: `claimUrl` (`https://t.me/<bot>?start=claim_...`).
 
 #### Path B — Full CLI Secret Provisioning (User provided `TG_BOT_TOKEN` + `TG_CHAT_ID` + optional `GITHUB_PAT`)
-1. Generate random `TG_WEBHOOK_SECRET` and `TRIGGER_SECRET` using Node `crypto.randomBytes(24).toString("hex")`.
+1. Generate random `ENC_KEY`, `TG_WEBHOOK_SECRET`, and `TRIGGER_SECRET` using Node `crypto.randomBytes(24).toString("hex")`.
 2. Upload secrets non-interactively via stdin pipe (`printf '%s' "$VALUE" | npx wrangler secret put <SECRET_NAME>`) for:
+   - `ENC_KEY`
    - `TG_BOT_TOKEN`
    - `TG_CHAT_ID`
    - `TG_WEBHOOK_SECRET`

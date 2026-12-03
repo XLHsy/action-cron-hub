@@ -257,6 +257,15 @@ export function planWithBuiltinNlp(prompt: string, config: HubConfig): AiConfigP
   };
 }
 
+function escapeHtmlText(text: string): string {
+  return text
+    .replaceAll("&", "&amp;")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;")
+    .replaceAll('"', "&quot;")
+    .replaceAll("'", "&#39;");
+}
+
 async function planWithExternalLlm(
   prompt: string,
   config: HubConfig,
@@ -294,6 +303,7 @@ async function planWithExternalLlm(
       Authorization: `Bearer ${env.AI_API_KEY}`,
       "Content-Type": "application/json",
     },
+    signal: AbortSignal.timeout(20_000),
     body: JSON.stringify({
       model,
       temperature: 0.1,
@@ -328,13 +338,32 @@ async function planWithExternalLlm(
   for (const act of parsed.actions ?? []) {
     const kind = String(act.type || "");
     if (kind === "upsert_job" && act.job && typeof act.job === "object") {
-      const j = act.job as JobConfig;
-      parseRepoSlug(j.repo);
-      parseCronExpression(j.cron);
-      validatedActions.push({
-        type: "upsert_job",
-        job: { ...j, keepAlive: j.keepAlive ?? true, maxRetries: j.maxRetries ?? 1 },
-      });
+      const raw = act.job as Record<string, unknown>;
+      const id = String(raw.id ?? "").trim();
+      const name = String(raw.name ?? "").trim() || id;
+      const repo = String(raw.repo ?? "").trim();
+      const workflow = String(raw.workflow ?? "").trim();
+      const cron = String(raw.cron ?? "").trim();
+      if (!id || !/^[\w-]{1,40}$/.test(id) || !workflow) continue;
+      parseRepoSlug(repo);
+      parseCronExpression(cron);
+      const job: JobConfig = {
+        id,
+        name,
+        repo,
+        workflow,
+        cron,
+        ref: typeof raw.ref === "string" && raw.ref.trim() ? raw.ref.trim() : "main",
+        keepAlive: typeof raw.keepAlive === "boolean" ? raw.keepAlive : true,
+        maxRetries:
+          typeof raw.maxRetries === "number" && Number.isFinite(raw.maxRetries)
+            ? Math.min(Math.max(Math.floor(raw.maxRetries), 0), 3)
+            : 1,
+      };
+      if (typeof raw.timeoutMinutes === "number" && Number.isFinite(raw.timeoutMinutes)) {
+        job.timeoutMinutes = Math.min(Math.max(Math.floor(raw.timeoutMinutes), 1), 360);
+      }
+      validatedActions.push({ type: "upsert_job", job });
     } else if (kind === "update_cron") {
       const target = config.jobs.find((j) => j.id === act.jobId);
       const newCron = String(act.newCron || "");
@@ -364,7 +393,10 @@ async function planWithExternalLlm(
     engine: "llm",
     summary: parsed.summary || "AI 已生成配置变更方案",
     actions: validatedActions,
-    adviceHtml: parsed.advice,
+    adviceHtml:
+      typeof parsed.advice === "string" && parsed.advice.trim()
+        ? escapeHtmlText(parsed.advice.trim())
+        : undefined,
     createdAtMs: Date.now(),
   };
 }

@@ -17,12 +17,14 @@ import {
   bindOrRotateTelegramBot,
   bootstrapHubInstance,
   computeBootstrapStatus,
+  getSetupTokenSource,
   loadDynamicSettings,
   resolveEffectiveEnv,
 } from "./settings";
 import { handleTelegramWebhook, sendTelegramHtml } from "./telegram";
 import type { AiConfigPlan, AppEnv, JobConfig } from "./types";
 import { renderWebAppHtml } from "./ui";
+import { APP_VERSION } from "./version";
 
 async function checkBearerAuth(request: Request, env: AppEnv): Promise<boolean> {
   const authHeader = request.headers.get("Authorization") ?? "";
@@ -54,7 +56,7 @@ export default {
         return Response.json({
           ok: true,
           service: "action-cron-hub",
-          version: "1.4.0",
+          version: APP_VERSION,
           mode: isGuideMode ? "guide" : "hub",
         });
       }
@@ -76,6 +78,7 @@ export default {
             hasBot: Boolean(env.TG_BOT_TOKEN),
             hasOwner: false,
             hasPat: false,
+            hasEncryptionKey: false,
             needsBootstrap: false,
             awaitingOwnerClaim: false,
           });
@@ -86,15 +89,18 @@ export default {
           ok: true,
           mode: "hub",
           ...status,
+          // Tells the setup page where to find the one-time token (never the token itself).
+          setupTokenFrom: status.initialized ? undefined : getSetupTokenSource(env),
         });
       }
 
-      // Zero-CLI one-time bootstrap endpoint (supports PAT-only, Bot-only, or PAT+Bot together; permanently locks once initialized)
+      // Zero-CLI one-time bootstrap endpoint (requires the one-time setup token; permanently locks once initialized)
       if (request.method === "POST" && url.pathname === "/api/bootstrap") {
         if (isGuideMode) {
           return Response.json({ error: "Guide mode does not support hub bootstrap" }, { status: 400 });
         }
         const body = (await request.json()) as {
+          setupToken?: string;
           githubPat?: string;
           botToken?: string;
           adminKey?: string;
@@ -102,11 +108,14 @@ export default {
         const res = await bootstrapHubInstance({
           rawEnv: env,
           workerOrigin: url.origin,
+          setupToken: body.setupToken,
           githubPat: body.githubPat,
           botToken: body.botToken,
           customAdminKey: body.adminKey,
         });
-        return Response.json(res, { status: res.ok ? 200 : 400 });
+        return Response.json(res, {
+          status: res.ok ? 200 : res.setupTokenRequired ? 401 : 400,
+        });
       }
 
       // 2. Telegram Bot Interactive Webhook (Guide Bot mode vs Personal Hub mode)
@@ -142,14 +151,21 @@ export default {
           if (!effectiveEnv.GITHUB_PAT) {
             return Response.json({ error: "尚未绑定 GITHUB_PAT" }, { status: 400 });
           }
+          const rawPage = Number(url.searchParams.get("page") || "1");
+          const rawPerPage = Number(url.searchParams.get("perPage") || "15");
+          const page = Number.isFinite(rawPage) ? Math.max(1, Math.floor(rawPage)) : 1;
+          const perPage = Number.isFinite(rawPerPage)
+            ? Math.min(Math.max(Math.floor(rawPerPage), 1), 18)
+            : 15;
           const config = await loadHubConfig(effectiveEnv);
           const managedKeys = new Set(config.jobs.map((j) => `${j.repo}#${j.workflow}`));
-          const candidates = await discoverUserWorkflows({
+          const result = await discoverUserWorkflows({
             pat: effectiveEnv.GITHUB_PAT,
             managedKeys,
-            maxRepos: 15,
+            page,
+            perPage,
           });
-          return Response.json({ ok: true, candidates });
+          return Response.json({ ok: true, ...result });
         }
 
         if (request.method === "POST" && url.pathname === "/api/ai/plan") {

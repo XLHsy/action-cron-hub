@@ -1,6 +1,6 @@
 {
   "name": "action-cron-hub",
-  "version": "1.4.0",
+  "version": "1.4.1",
   "description": "Zero-cost Cloudflare Worker butler for GitHub Actions cron jobs: timezone-aware workflow_dispatch, missed-run redelivery, auto-retry, N-in-1 Telegram digest, /logs console, and 60-day keepalive.",
   "private": false,
   "type": "module",

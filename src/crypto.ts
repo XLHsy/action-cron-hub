@@ -32,3 +32,17 @@ export async function verifySecretToken(
   }
   return diff === 0;
 }
+
+/**
+ * Detects accidentally pasted secrets (GitHub PATs, Telegram Bot tokens, LLM API keys)
+ * so bots can delete the message immediately instead of echoing or forwarding to an LLM.
+ */
+export function isSensitiveSecretInput(text: string): boolean {
+  const t = text.trim();
+  return (
+    /^github_pat_[A-Za-z0-9_]{20,}$/.test(t) ||
+    /^gh[pousr]_[A-Za-z0-9]{20,}$/.test(t) ||
+    /^\d{6,}:[A-Za-z0-9_-]{25,}$/.test(t) ||
+    /^sk-[A-Za-z0-9_-]{20,}$/.test(t)
+  );
+}

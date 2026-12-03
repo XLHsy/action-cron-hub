@@ -24,12 +24,34 @@ const MIN_AGE_BEFORE_POLL_MS = 15_000;
 const REDELIVER_AFTER_MS = 3 * 60_000;
 const MISSED_GIVE_UP_AFTER_MS = 10 * 60_000;
 const KEEPALIVE_INTERVAL_MS = 7 * 24 * 3600_000;
-/** Protects Cloudflare Workers Free plan's 50-subrequest ceiling even when 25+ repos are configured. */
-const MAX_GITHUB_SETTLEMENTS_PER_INVOCATION = 10;
+const MISSING_PAT_ALERT_INTERVAL_MS = 24 * 3600_000;
+/**
+ * Hard per-invocation external `fetch` ceiling (leaves 10-subrequest headroom below
+ * Cloudflare Workers Free plan's 50-subrequest limit for Telegram notifications).
+ */
+export const MAX_SUBREQUESTS_PER_INVOCATION = 40;
+/** Max unique workflows inspected in a single keepalive batch (<= 15 * 2 = 30 fetches). */
+export const KEEPALIVE_BATCH_SIZE = 15;
+/** Worst-case external `fetch` count inside `fetchRunLogTail` (jobs + redirect + blob). */
+const LOG_TAIL_FETCH_COST = 3;
 
-interface SubrequestBudget {
-  settledOrFetched: number;
-  maxAllowed: number;
+export interface SubrequestBudget {
+  used: number;
+  limit: number;
+}
+
+export function createSubrequestBudget(
+  limit = MAX_SUBREQUESTS_PER_INVOCATION,
+): SubrequestBudget {
+  return { used: 0, limit };
+}
+
+function canSpendSubrequests(budget: SubrequestBudget, cost: number): boolean {
+  return budget.used + cost <= budget.limit;
+}
+
+function spendSubrequests(budget: SubrequestBudget, cost: number): void {
+  budget.used += cost;
 }
 
 function isItemSettled(item: JobRunTracker): boolean {
@@ -41,24 +63,46 @@ function isItemSettled(item: JobRunTracker): boolean {
   );
 }
 
+/** Run IDs already attributed to any tracked item, so one run is never matched twice. */
+function collectClaimedRunIds(state: HubPersistedState): Set<number> {
+  const ids = new Set<number>();
+  for (const batch of state.activeBatches) {
+    for (const item of batch.items) {
+      if (typeof item.runId === "number") ids.add(item.runId);
+    }
+  }
+  return ids;
+}
+
 async function dispatchJobsIntoBatch(params: {
   pat: string;
   jobs: JobConfig[];
   source: "cron" | "telegram" | "http";
   label: string;
   nowMs: number;
+  budget: SubrequestBudget;
   extraInputs?: Record<string, string>;
-}): Promise<ActiveBatch> {
+}): Promise<{ batch: ActiveBatch; dispatchedJobIds: string[]; deferredJobs: JobConfig[] }> {
   const nowIso = new Date(params.nowMs).toISOString();
   const items: JobRunTracker[] = [];
+  const dispatchedJobIds: string[] = [];
+  const deferredJobs: JobConfig[] = [];
 
-  for (const job of params.jobs) {
+  for (let i = 0; i < params.jobs.length; i++) {
+    const job = params.jobs[i]!;
+    if (!canSpendSubrequests(params.budget, 1)) {
+      deferredJobs.push(...params.jobs.slice(i));
+      break;
+    }
+    spendSubrequests(params.budget, 1);
+
     const mergedInputs =
       job.inputs || params.extraInputs
         ? { ...(job.inputs ?? {}), ...(params.extraInputs ?? {}) }
         : undefined;
 
     const ref = job.ref || "main";
+    dispatchedJobIds.push(job.id);
     try {
       const res = await dispatchWorkflow({
         pat: params.pat,
@@ -107,11 +151,15 @@ async function dispatchJobsIntoBatch(params: {
   }
 
   return {
-    batchId: `${params.source}-${params.nowMs}-${crypto.randomUUID().slice(0, 8)}`,
-    source: params.source,
-    label: params.label,
-    createdAt: nowIso,
-    items,
+    batch: {
+      batchId: `${params.source}-${params.nowMs}-${crypto.randomUUID().slice(0, 8)}`,
+      source: params.source,
+      label: params.label,
+      createdAt: nowIso,
+      items,
+    },
+    dispatchedJobIds,
+    deferredJobs,
   };
 }
 
@@ -121,7 +169,7 @@ export async function triggerManualBatch(params: {
   source: "telegram" | "http";
   extraInputs?: Record<string, string>;
   nowMs?: number;
-}): Promise<{ ok: boolean; error?: string; batch: ActiveBatch }> {
+}): Promise<{ ok: boolean; error?: string; batch: ActiveBatch; deferredCount?: number }> {
   const nowMs = params.nowMs ?? Date.now();
   const emptyBatch: ActiveBatch = {
     batchId: "none",
@@ -138,13 +186,15 @@ export async function triggerManualBatch(params: {
   const config = await loadHubConfig(params.env);
   const defaultTz = config.timezone || params.env.DEFAULT_TIMEZONE || "Asia/Shanghai";
   const label = `${formatLocalDateTime(nowMs, defaultTz)} 手动触发`;
+  const budget = createSubrequestBudget();
 
-  const batch = await dispatchJobsIntoBatch({
+  const { batch, deferredJobs } = await dispatchJobsIntoBatch({
     pat: params.env.GITHUB_PAT,
     jobs: params.jobs,
     source: params.source,
     label,
     nowMs,
+    budget,
     extraInputs: params.extraInputs,
   });
 
@@ -157,7 +207,11 @@ export async function triggerManualBatch(params: {
     await saveHubState(params.env, state, nowMs);
   }
 
-  return { ok: true, batch };
+  return {
+    ok: true,
+    batch,
+    ...(deferredJobs.length > 0 ? { deferredCount: deferredJobs.length } : {}),
+  };
 }
 
 async function pollSingleItem(
@@ -172,7 +226,7 @@ async function pollSingleItem(
   if (
     isItemSettled(item) ||
     !env.GITHUB_PAT ||
-    budget.settledOrFetched >= budget.maxAllowed
+    !canSpendSubrequests(budget, 1)
   ) {
     return;
   }
@@ -186,22 +240,38 @@ async function pollSingleItem(
   let run = null;
 
   if (!item.runId) {
-    run = await findMatchingWorkflowRun({
+    spendSubrequests(budget, 1);
+    const lookup = await findMatchingWorkflowRun({
       pat,
       repo: item.repo,
       workflow: item.workflow,
       ref: item.ref,
       dispatchedAtIso: item.dispatchedAt,
+      excludeRunIds: collectClaimedRunIds(state),
     });
 
-    if (run) {
+    if (lookup.kind === "found") {
+      run = lookup.run;
       item.runId = run.id;
       item.htmlUrl = run.html_url;
       item.startedAt = run.run_started_at ?? run.created_at;
       item.status = "running";
+    } else if (lookup.kind === "error") {
+      // GitHub lookup failed (5xx / rate limit). We do NOT know whether the run exists,
+      // so never re-dispatch here — just wait for the next tick, bounded by the job timeout.
+      if (nowMs - batchCreatedAtMs >= item.timeoutMinutes * 60_000) {
+        item.status = "timed_out";
+        item.completedAt = new Date(nowMs).toISOString();
+        item.errorDetail = `查询 GitHub 运行记录持续失败（HTTP ${lookup.status}）且超过 ${item.timeoutMinutes} 分钟上限`;
+      }
+      return;
     } else {
       const elapsedSinceDispatch = nowMs - dispatchedMs;
       if (elapsedSinceDispatch >= REDELIVER_AFTER_MS && item.redeliverCount < 1) {
+        if (!canSpendSubrequests(budget, 1)) {
+          return;
+        }
+        spendSubrequests(budget, 1);
         const redeliver = await dispatchWorkflow({
           pat,
           repo: item.repo,
@@ -241,6 +311,7 @@ async function pollSingleItem(
       return;
     }
   } else {
+    spendSubrequests(budget, 1);
     run = await getWorkflowRun({
       pat,
       repo: item.repo,
@@ -283,6 +354,10 @@ async function pollSingleItem(
     run.conclusion === "failure" || run.conclusion === "timed_out";
 
   if (isRetriableFailure && item.retryCount < item.maxRetries) {
+    if (!canSpendSubrequests(budget, 1)) {
+      return;
+    }
+    spendSubrequests(budget, 1);
     const rerunTriggered = await rerunFailedJobs({
       pat,
       repo: item.repo,
@@ -305,7 +380,12 @@ async function pollSingleItem(
     }
   }
 
-  budget.settledOrFetched += 1;
+  if (!canSpendSubrequests(budget, LOG_TAIL_FETCH_COST)) {
+    // Defer settling to the next tick so we can fetch logs without exceeding subrequest limits.
+    return;
+  }
+  spendSubrequests(budget, LOG_TAIL_FETCH_COST);
+
   item.status = "completed";
   item.conclusion = run.conclusion;
   item.completedAt = run.updated_at;
@@ -358,10 +438,7 @@ export async function syncActiveBatchesNow(
   }
 
   const config = await loadHubConfig(env);
-  const budget: SubrequestBudget = {
-    settledOrFetched: 0,
-    maxAllowed: MAX_GITHUB_SETTLEMENTS_PER_INVOCATION,
-  };
+  const budget = createSubrequestBudget();
 
   let completedBatches = 0;
   const remaining: ActiveBatch[] = [];
@@ -373,6 +450,7 @@ export async function syncActiveBatchesNow(
     if (batch.items.every(isItemSettled)) {
       const digestHtml = formatBatchDigestHtml(batch, config, env, nowMs);
       await sendTelegramHtml(env, digestHtml);
+      spendSubrequests(budget, 1);
       completedBatches += 1;
     } else {
       remaining.push(batch);
@@ -404,14 +482,15 @@ export async function generateLiveDigestHtml(
   const enabledJobs = config.jobs.filter((j) => j.enabled !== false);
   const items: JobRunTracker[] = [];
   let stateUpdated = false;
-  let fetchedCount = 0;
+  const budget = createSubrequestBudget();
   const configuredTail = Math.min(Math.max(Number(env.LOG_TAIL_LINES || 4), 3), 12);
 
   for (const job of enabledJobs) {
     const cached = state.latestRuns[job.id];
     let run = null;
 
-    if (fetchedCount < MAX_GITHUB_SETTLEMENTS_PER_INVOCATION) {
+    if (canSpendSubrequests(budget, 1)) {
+      spendSubrequests(budget, 1);
       run = await getLatestWorkflowRun({
         pat: env.GITHUB_PAT,
         repo: job.repo,
@@ -431,9 +510,9 @@ export async function generateLiveDigestHtml(
       if (
         !canReuseCachedSummary &&
         run.status === "completed" &&
-        fetchedCount < MAX_GITHUB_SETTLEMENTS_PER_INVOCATION
+        canSpendSubrequests(budget, LOG_TAIL_FETCH_COST)
       ) {
-        fetchedCount += 1;
+        spendSubrequests(budget, LOG_TAIL_FETCH_COST);
         summary = await fetchRunLogTail({
           pat: env.GITHUB_PAT,
           repo: job.repo,
@@ -517,42 +596,165 @@ export async function generateLiveDigestHtml(
   return formatBatchDigestHtml(syntheticBatch, config, env, nowMs);
 }
 
-export async function runKeepAliveSweep(
-  env: AppEnv,
-  config: HubConfig,
-  nowMs = Date.now(),
-): Promise<{
+interface KeepAliveTarget {
+  name: string;
+  repo: string;
+  workflow: string;
+}
+
+export interface KeepAliveSweepResult {
   checkedCount: number;
-  rescued: Array<{ repo: string; workflow: string }>;
-}> {
-  if (!env.GITHUB_PAT) {
-    return { checkedCount: 0, rescued: [] };
-  }
+  totalTargets: number;
+  remainingCount: number;
+  failedCount: number;
+  rescued: Array<{ name: string; repo: string; workflow: string }>;
+}
 
+function collectKeepAliveTargets(config: HubConfig): KeepAliveTarget[] {
   const seenKeys = new Set<string>();
-  const rescued: Array<{ repo: string; workflow: string }> = [];
-
+  const targets: KeepAliveTarget[] = [];
   for (const job of config.jobs) {
     if (job.enabled === false || job.keepAlive === false) continue;
     const key = `${job.repo}#${job.workflow}`;
     if (seenKeys.has(key)) continue;
     seenKeys.add(key);
+    targets.push({ name: job.name, repo: job.repo, workflow: job.workflow });
+  }
+  return targets;
+}
 
-    const res = await ensureWorkflowActive({
-      pat: env.GITHUB_PAT,
-      repo: job.repo,
-      workflow: job.workflow,
-    });
-    if (res.reEnabled) {
-      rescued.push({ repo: job.repo, workflow: job.workflow });
+/**
+ * Inspects up to `batchSize` unique workflows (bounded by `budget`), advancing
+ * `state.keepAliveCursor` across ticks for large fleets and ALWAYS recording
+ * `state.lastKeepAliveAt` even if checks fail so outages never trigger 5-minute loops.
+ */
+async function executeKeepAliveBatch(params: {
+  pat: string;
+  config: HubConfig;
+  state: HubPersistedState;
+  nowMs: number;
+  budget: SubrequestBudget;
+  batchSize?: number;
+}): Promise<KeepAliveSweepResult> {
+  const targets = collectKeepAliveTargets(params.config);
+  const batchSize = Math.max(1, params.batchSize ?? KEEPALIVE_BATCH_SIZE);
+  const rescued: Array<{ name: string; repo: string; workflow: string }> = [];
+
+  if (targets.length === 0) {
+    params.state.keepAliveCursor = undefined;
+    params.state.lastKeepAliveAt = new Date(params.nowMs).toISOString();
+    return { checkedCount: 0, totalTargets: 0, remainingCount: 0, failedCount: 0, rescued };
+  }
+
+  const startIndex =
+    typeof params.state.keepAliveCursor === "number" &&
+    params.state.keepAliveCursor > 0 &&
+    params.state.keepAliveCursor < targets.length
+      ? params.state.keepAliveCursor
+      : 0;
+
+  let checkedCount = 0;
+  let failedCount = 0;
+
+  try {
+    for (
+      let i = startIndex;
+      i < targets.length && checkedCount < batchSize;
+      i++
+    ) {
+      if (!canSpendSubrequests(params.budget, 2)) {
+        break;
+      }
+      const target = targets[i]!;
+      checkedCount += 1;
+
+      try {
+        const res = await ensureWorkflowActive({
+          pat: params.pat,
+          repo: target.repo,
+          workflow: target.workflow,
+        });
+        spendSubrequests(params.budget, res.subrequestsUsed);
+        if (res.failed) {
+          failedCount += 1;
+        } else if (res.reEnabled) {
+          rescued.push({
+            name: target.name,
+            repo: target.repo,
+            workflow: target.workflow,
+          });
+        }
+      } catch (err) {
+        spendSubrequests(params.budget, 2);
+        failedCount += 1;
+        console.warn(
+          JSON.stringify({
+            event: "keepalive_check_error",
+            repo: target.repo,
+            workflow: target.workflow,
+            error: err instanceof Error ? err.message : String(err),
+          }),
+        );
+      }
     }
+  } finally {
+    const nextCursor = startIndex + checkedCount;
+    const allFailed = checkedCount > 0 && failedCount === checkedCount;
+    const reachedEnd = nextCursor >= targets.length;
+
+    if (reachedEnd || allFailed) {
+      params.state.keepAliveCursor = undefined;
+    } else if (checkedCount > 0) {
+      params.state.keepAliveCursor = nextCursor;
+    }
+    // Always record timestamp (even on partial or full failure) to prevent 5-minute retry storms.
+    params.state.lastKeepAliveAt = new Date(params.nowMs).toISOString();
+  }
+
+  const remainingCount =
+    typeof params.state.keepAliveCursor === "number"
+      ? Math.max(0, targets.length - params.state.keepAliveCursor)
+      : 0;
+
+  return {
+    checkedCount,
+    totalTargets: targets.length,
+    remainingCount,
+    failedCount,
+    rescued,
+  };
+}
+
+export async function runKeepAliveSweep(
+  env: AppEnv,
+  config: HubConfig,
+  nowMs = Date.now(),
+  options?: { batchSize?: number; budgetLimit?: number },
+): Promise<KeepAliveSweepResult> {
+  if (!env.GITHUB_PAT) {
+    return {
+      checkedCount: 0,
+      totalTargets: 0,
+      remainingCount: 0,
+      failedCount: 0,
+      rescued: [],
+    };
   }
 
   const state = await loadHubState(env);
-  state.lastKeepAliveAt = new Date(nowMs).toISOString();
-  await saveHubState(env, state, nowMs);
-
-  return { checkedCount: seenKeys.size, rescued };
+  const budget = createSubrequestBudget(options?.budgetLimit ?? MAX_SUBREQUESTS_PER_INVOCATION);
+  try {
+    return await executeKeepAliveBatch({
+      pat: env.GITHUB_PAT,
+      config,
+      state,
+      nowMs,
+      budget,
+      batchSize: options?.batchSize,
+    });
+  } finally {
+    await saveHubState(env, state, nowMs);
+  }
 }
 
 export interface ScheduledTickSummary {
@@ -561,26 +763,40 @@ export interface ScheduledTickSummary {
   completedBatches: number;
   activeBatchesRemaining: number;
   kvWritten: boolean;
+  subrequestsUsed?: number;
 }
 
 export async function runScheduledTick(
   env: AppEnv,
   nowMs = Date.now(),
+  options?: { subrequestLimit?: number; keepAliveBatchSize?: number },
 ): Promise<ScheduledTickSummary> {
   if (!env.GITHUB_PAT) {
     console.error(
       JSON.stringify({ event: "scheduler_error", reason: "missing_github_pat" }),
     );
-    await sendTelegramHtml(
-      env,
-      "❌ <b>action-cron-hub 告警</b>：未配置 <code>GITHUB_PAT</code> Secret，定时调度无法执行。",
-    );
+    let kvWritten = false;
+    if (env.TG_BOT_TOKEN && env.TG_CHAT_ID) {
+      const state = await loadHubState(env);
+      const lastAlertMs = state.lastMissingPatAlertAt
+        ? Date.parse(state.lastMissingPatAlertAt)
+        : 0;
+      if (!lastAlertMs || nowMs - lastAlertMs >= MISSING_PAT_ALERT_INTERVAL_MS) {
+        await sendTelegramHtml(
+          env,
+          "❌ <b>action-cron-hub 告警</b>：未配置 <code>GITHUB_PAT</code> Secret，定时调度无法执行（24 小时内仅提醒一次）。",
+        );
+        state.lastMissingPatAlertAt = new Date(nowMs).toISOString();
+        await saveHubState(env, state, nowMs);
+        kvWritten = true;
+      }
+    }
     return {
       ok: false,
       dispatchedJobs: [],
       completedBatches: 0,
       activeBatchesRemaining: 0,
-      kvWritten: false,
+      kvWritten,
     };
   }
 
@@ -588,9 +804,15 @@ export async function runScheduledTick(
   const state = await loadHubState(env);
   const pausedSet = new Set(state.pausedJobs);
   const defaultTz = config.timezone || env.DEFAULT_TIMEZONE || "Asia/Shanghai";
+  const budget = createSubrequestBudget(options?.subrequestLimit ?? MAX_SUBREQUESTS_PER_INVOCATION);
 
   let stateDirty = false;
-  const dueJobs: JobConfig[] = [];
+  if (state.lastMissingPatAlertAt) {
+    state.lastMissingPatAlertAt = undefined;
+    stateDirty = true;
+  }
+
+  const dueJobs: Array<{ job: JobConfig; matchedMinuteMs: number }> = [];
   let batchMinuteMs: number | null = null;
 
   const windowStartMs = nowMs - CRON_LOOKBACK_WINDOW_MS;
@@ -609,36 +831,45 @@ export async function runScheduledTick(
       continue;
     }
 
-    state.firedMap[job.id] = match.matchedEpochMinuteMs;
     batchMinuteMs = match.matchedEpochMinuteMs;
-    dueJobs.push(job);
-    stateDirty = true;
+    dueJobs.push({ job, matchedMinuteMs: match.matchedEpochMinuteMs });
   }
 
+  const dispatchedJobIds: string[] = [];
   if (dueJobs.length > 0) {
     const labelTime = formatLocalDateTime(batchMinuteMs ?? nowMs, defaultTz);
-    const batch = await dispatchJobsIntoBatch({
+    const dispatchRes = await dispatchJobsIntoBatch({
       pat: env.GITHUB_PAT,
-      jobs: dueJobs,
+      jobs: dueJobs.map((d) => d.job),
       source: "cron",
       label: `${labelTime} (${defaultTz})`,
       nowMs,
+      budget,
     });
-    state.activeBatches.push(batch);
-    console.log(
-      JSON.stringify({
-        event: "cron_batch_dispatched",
-        batchId: batch.batchId,
-        jobs: dueJobs.map((j) => j.id),
-      }),
-    );
+
+    const dispatchedSet = new Set(dispatchRes.dispatchedJobIds);
+    for (const d of dueJobs) {
+      if (dispatchedSet.has(d.job.id)) {
+        state.firedMap[d.job.id] = d.matchedMinuteMs;
+        dispatchedJobIds.push(d.job.id);
+      }
+    }
+
+    if (dispatchRes.batch.items.length > 0) {
+      state.activeBatches.push(dispatchRes.batch);
+      stateDirty = true;
+      console.log(
+        JSON.stringify({
+          event: "cron_batch_dispatched",
+          batchId: dispatchRes.batch.batchId,
+          jobs: dispatchRes.dispatchedJobIds,
+          deferredCount: dispatchRes.deferredJobs.length,
+        }),
+      );
+    }
   }
 
   let completedBatches = 0;
-  const budget: SubrequestBudget = {
-    settledOrFetched: 0,
-    maxAllowed: MAX_GITHUB_SETTLEMENTS_PER_INVOCATION,
-  };
 
   if (state.activeBatches.length > 0) {
     const remainingBatches: ActiveBatch[] = [];
@@ -651,6 +882,7 @@ export async function runScheduledTick(
       if (batch.items.every(isItemSettled)) {
         const digestHtml = formatBatchDigestHtml(batch, config, env, nowMs);
         await sendTelegramHtml(env, digestHtml);
+        spendSubrequests(budget, 1);
         completedBatches += 1;
         console.log(
           JSON.stringify({
@@ -667,42 +899,41 @@ export async function runScheduledTick(
     stateDirty = true;
   }
 
-  // Run weekly keepalive sweep only on idle ticks so subrequest budget stays ample
+  // Run weekly keepalive sweep in batches only on idle ticks so subrequest budget stays ample
+  const hasKeepAliveTargets = config.jobs.some(
+    (j) => j.enabled !== false && j.keepAlive !== false,
+  );
   const lastKeepAliveMs = state.lastKeepAliveAt ? Date.parse(state.lastKeepAliveAt) : 0;
+  const keepAliveDue =
+    (state.keepAliveCursor ?? 0) > 0 ||
+    !lastKeepAliveMs ||
+    nowMs - lastKeepAliveMs >= KEEPALIVE_INTERVAL_MS;
+
   if (
-    dueJobs.length === 0 &&
-    budget.settledOrFetched === 0 &&
-    (!lastKeepAliveMs || nowMs - lastKeepAliveMs >= KEEPALIVE_INTERVAL_MS)
+    hasKeepAliveTargets &&
+    dispatchedJobIds.length === 0 &&
+    budget.used === 0 &&
+    canSpendSubrequests(budget, 2) &&
+    keepAliveDue
   ) {
-    const seenKeys = new Set<string>();
-    const rescued: string[] = [];
-
-    for (const job of config.jobs) {
-      if (job.enabled === false || job.keepAlive === false) continue;
-      const key = `${job.repo}#${job.workflow}`;
-      if (seenKeys.has(key)) continue;
-      seenKeys.add(key);
-
-      const res = await ensureWorkflowActive({
-        pat: env.GITHUB_PAT,
-        repo: job.repo,
-        workflow: job.workflow,
-      });
-      if (res.reEnabled) {
-        rescued.push(`${job.name} (${job.repo})`);
-      }
-    }
-
-    state.lastKeepAliveAt = new Date(nowMs).toISOString();
+    const sweep = await executeKeepAliveBatch({
+      pat: env.GITHUB_PAT,
+      config,
+      state,
+      nowMs,
+      budget,
+      batchSize: options?.keepAliveBatchSize,
+    });
     stateDirty = true;
 
-    if (rescued.length > 0) {
+    if (sweep.rescued.length > 0) {
       await sendTelegramHtml(
         env,
-        `🛡️ <b>60 天防休眠保活通知</b>\n已自动重新激活以下因仓库无提交而被 GitHub 停用的工作流：\n${rescued
-          .map((r) => `• <code>${escapeHtml(r)}</code>`)
+        `🛡️ <b>60 天防休眠保活通知</b>\n已自动重新激活以下因仓库无提交而被 GitHub 停用的工作流：\n${sweep.rescued
+          .map((r) => `• <code>${escapeHtml(`${r.name} (${r.repo})`)}</code>`)
           .join("\n")}`,
       );
+      spendSubrequests(budget, 1);
     }
   }
 
@@ -712,9 +943,10 @@ export async function runScheduledTick(
 
   return {
     ok: true,
-    dispatchedJobs: dueJobs.map((j) => j.id),
+    dispatchedJobs: dispatchedJobIds,
     completedBatches,
     activeBatchesRemaining: state.activeBatches.length,
     kvWritten: stateDirty,
+    subrequestsUsed: budget.used,
   };
 }

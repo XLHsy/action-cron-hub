@@ -3,6 +3,7 @@ node_modules/
 
 # Wrangler & Cloudflare local state
 .wrangler/
+worker-configuration.d.ts
 .dev.vars
 .env
 .env.*

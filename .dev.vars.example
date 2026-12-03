@@ -1,8 +1,12 @@
 # Copy this file to `.dev.vars` for local `npm run dev` testing.
 # NEVER commit `.dev.vars` to Git.
 
+# Dedicated encryption key for KV-stored secrets (never written to KV; set as a Wrangler secret)
+ENC_KEY=replace_with_32_char_random_hex_encryption_key
 GITHUB_PAT=github_pat_replace_me
 TG_BOT_TOKEN=123456789:ABCdefGHIjklMNOpqrSTUvwxYZ
 TG_CHAT_ID=123456789
 TG_WEBHOOK_SECRET=replace_with_32_char_random_hex_secret
 TRIGGER_SECRET=replace_with_optional_http_trigger_secret
+# One-time token required by POST /api/bootstrap (only used before the instance is initialized)
+SETUP_TOKEN=setup_replace_with_random_hex

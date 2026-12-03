@@ -105,20 +105,29 @@ export interface HubPersistedState {
   latestRuns: Record<string, LatestRunSummary>;
   /** ISO timestamp of the last 60-day inactivity keepalive sweep. */
   lastKeepAliveAt?: string;
+  /** Offset into the deduplicated keepalive target list when sweeping across multiple ticks. */
+  keepAliveCursor?: number;
+  /** ISO timestamp of the last missing-GITHUB_PAT alert sent to Telegram (throttled to 1/day). */
+  lastMissingPatAlertAt?: string;
 }
 
 export interface RuntimeSecrets {
+  /** Dedicated Wrangler secret used to derive the AES-256-GCM key for KV-stored secrets (never stored in KV). */
+  ENC_KEY?: string;
   GITHUB_PAT?: string;
   TG_BOT_TOKEN?: string;
   TG_CHAT_ID?: string;
   TG_WEBHOOK_SECRET?: string;
   TRIGGER_SECRET?: string;
+  /** One-time token required by `POST /api/bootstrap` (optional; falls back to a logged token). */
+  SETUP_TOKEN?: string;
   AI_API_KEY?: string;
   AI_BASE_URL?: string;
   AI_MODEL?: string;
 }
 
-export type AppEnv = Pick<Env, "STATE_KV"> & {
+export type AppEnv = {
+  STATE_KV: KVNamespace;
   DEFAULT_TIMEZONE?: string;
   LOG_TAIL_LINES?: string;
   PAT_EXPIRES_AT?: string;
@@ -129,6 +138,8 @@ export type AppEnv = Pick<Env, "STATE_KV"> & {
 } & RuntimeSecrets;
 
 export interface StoredEncryptedSecret {
+  /** Key derivation version: `2` = dedicated `ENC_KEY` Wrangler secret; omitted/`1` = legacy secret seed. */
+  v?: 1 | 2;
   iv: string;
   cipher: string;
 }
@@ -137,11 +148,17 @@ export interface DynamicHubSettings {
   initialized?: boolean;
   ownerChatId?: string;
   botUsername?: string;
+  encryptedTriggerSecret?: StoredEncryptedSecret;
+  encryptedWebhookSecret?: StoredEncryptedSecret;
+  /** @deprecated Legacy plaintext fields kept read-only for one-way migration to `ENC_KEY`. */
   bootstrapTriggerSecret?: string;
+  /** @deprecated Legacy plaintext fields kept read-only for one-way migration to `ENC_KEY`. */
   bootstrapWebhookSecret?: string;
   encryptedBotToken?: StoredEncryptedSecret;
   pendingClaimCode?: string;
   pendingClaimExpiresAtMs?: number;
+  /** Fallback one-time bootstrap token (only when no `SETUP_TOKEN` secret); wiped on lock. */
+  setupToken?: string;
   encryptedGithubPat?: StoredEncryptedSecret;
   githubLogin?: string;
   defaultTimezone?: string;
@@ -174,6 +191,8 @@ export interface WizardSessionState {
   expiresAtMs?: number;
   aiProviderPreset?: { name: string; baseUrl: string; model: string };
   scanCandidates?: DiscoveredWorkflowCandidate[];
+  scanPage?: number;
+  scanHasMore?: boolean;
   selectedCandidate?: DiscoveredWorkflowCandidate;
   pendingAiPlan?: AiConfigPlan;
 }

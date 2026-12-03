@@ -1,6 +1,6 @@
 import { parseNaturalTimeToCron } from "./ai-config";
 import { CATALOG_CATEGORIES, RECOMMENDED_ACTIONS } from "./catalog";
-import { verifySecretToken } from "./crypto";
+import { isSensitiveSecretInput, verifySecretToken } from "./crypto";
 import { buildSafePreBlock, escapeHtml, sendTelegramHtml } from "./telegram";
 import type {
   AppEnv,
@@ -104,16 +104,6 @@ async function editOrSend(params: {
     if (errText.includes("message is not modified")) return;
   }
   await sendTelegramHtml(params.env, params.html, params.chatId, params.markup);
-}
-
-function isSensitiveSecretInput(text: string): boolean {
-  const t = text.trim();
-  return (
-    /^github_pat_[A-Za-z0-9_]{20,}$/.test(t) ||
-    /^gh[pousr]_[A-Za-z0-9]{20,}$/.test(t) ||
-    /^\d{6,}:[A-Za-z0-9_-]{25,}$/.test(t) ||
-    /^sk-[A-Za-z0-9_-]{20,}$/.test(t)
-  );
 }
 
 function isSafePublicProbeUrl(rawUrl: string): URL | null {
@@ -331,8 +321,8 @@ async function probeDeployedWorker(rawUrl: string): Promise<{
   const origin = parsed.origin;
   try {
     const [healthResp, bootResp] = await Promise.all([
-      fetch(`${origin}/health`, { signal: AbortSignal.timeout(5000) }),
-      fetch(`${origin}/api/bootstrap/status`, { signal: AbortSignal.timeout(5000) }),
+      fetch(`${origin}/health`, { redirect: "manual", signal: AbortSignal.timeout(5000) }),
+      fetch(`${origin}/api/bootstrap/status`, { redirect: "manual", signal: AbortSignal.timeout(5000) }),
     ]);
 
     if (!healthResp.ok) {

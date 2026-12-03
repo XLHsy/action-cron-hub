@@ -169,7 +169,17 @@ export function renderWebAppHtml(): string {
         <p style="font-size:13px;color:var(--muted);margin-bottom:16px;text-align:center;">
           同页一次配齐，无需反复切换软件！填好 <b>GitHub PAT</b> 即可当页批量勾选仓库上线；<b>Telegram 机器人可同时填，也可直接跳过稍后再绑</b>（或只填 Bot Token 全程在 TG 内完成引导）。
         </p>
+        <div id="bootEncKeyWarn" class="hidden" style="margin-bottom:12px;padding:10px 12px;border-radius:10px;background:rgba(245,158,11,.12);border:1px solid rgba(245,158,11,.4);font-size:12.5px;color:#fcd34d;">
+          ⚠️ 尚未检测到 <code>ENC_KEY</code> Secret：请先到 Cloudflare 控制台 → Workers → <b>Settings → Variables and Secrets</b> 添加类型为 <b>Secret</b> 的 <code>ENC_KEY</code>（任意 32 位随机字符，不会存入 KV），再回来点击激活。
+        </div>
         <div id="bootFormArea" style="display:flex;flex-direction:column;gap:12px;">
+          <div class="form-row">
+            <label>0. 初始化令牌（必填，防止他人抢先初始化你的实例）</label>
+            <input id="bootSetupToken" type="password" class="input" autocomplete="off" placeholder="setup_..." />
+            <div id="bootSetupTokenHint" style="font-size:12px;color:var(--muted);margin-top:4px;">
+              填写部署时设置的 <code>SETUP_TOKEN</code>；未设置时，在 Cloudflare 控制台 → Workers → 本 Worker → Logs（或 <code>npx wrangler tail</code>）中查找 <code>setup_token</code> 日志。
+            </div>
+          </div>
           <div class="form-row">
             <div style="display:flex;justify-content:space-between;align-items:center;">
               <label>1. GitHub Fine-grained PAT（推荐填写，用于扫描与触发仓库）</label>
@@ -211,6 +221,9 @@ export function renderWebAppHtml(): string {
             </div>
           </div>
           <div id="bootScanList" style="max-height:260px;overflow-y:auto;border:1px solid var(--border);border-radius:10px;padding:6px 12px;background:#0a101f;"></div>
+          <div id="bootScanMoreWrap" class="hidden" style="margin-top:8px;text-align:center;">
+            <button id="bootScanMoreBtn" class="btn sm" onclick="loadMoreDiscoverCandidates('boot')">📥 加载下一页仓库</button>
+          </div>
           <div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-top:12px;justify-content:space-between;">
             <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
               <span style="font-size:12.5px;color:var(--muted);">统一运行时间 (北京时间)：</span>
@@ -371,11 +384,15 @@ export function renderWebAppHtml(): string {
     let activeCategory = "all";
     let lastModalRawText = "";
 
-    // Extract client-only #key=... fragment on arrival (never transmitted in HTTP URL)
+    // Extract client-only #key=... / #setup=... fragments on arrival (never transmitted in HTTP URL)
+    let pendingSetupTokenFromHash = "";
     (function initKeyFromHash() {
       if (location.hash.startsWith("#key=")) {
         const k = decodeURIComponent(location.hash.slice(5)).trim();
         if (k) localStorage.setItem(STORAGE_KEY, k);
+        history.replaceState(null, "", location.pathname + location.search);
+      } else if (location.hash.startsWith("#setup=")) {
+        pendingSetupTokenFromHash = decodeURIComponent(location.hash.slice(7)).trim();
         history.replaceState(null, "", location.pathname + location.search);
       }
     })();
@@ -391,7 +408,12 @@ export function renderWebAppHtml(): string {
     }
 
     function esc(s) {
-      return String(s ?? "").replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;").replace(/"/g,"&quot;");
+      return String(s ?? "")
+        .replace(/&/g,"&amp;")
+        .replace(/</g,"&lt;")
+        .replace(/>/g,"&gt;")
+        .replace(/"/g,"&quot;")
+        .replace(/'/g,"&#39;");
     }
 
     async function apiFetch(path, opts = {}) {
@@ -437,6 +459,15 @@ export function renderWebAppHtml(): string {
           const st = await bootResp.json();
           if (st.needsBootstrap) {
             document.getElementById("bootstrapBox").classList.remove("hidden");
+            if (pendingSetupTokenFromHash) {
+              document.getElementById("bootSetupToken").value = pendingSetupTokenFromHash;
+            }
+            if (st.setupTokenFrom === "secret") {
+              document.getElementById("bootSetupTokenHint").innerHTML = "填写部署时设置的 <code>SETUP_TOKEN</code> Secret。";
+            }
+            if (st.hasEncryptionKey === false) {
+              document.getElementById("bootEncKeyWarn").classList.remove("hidden");
+            }
             document.getElementById("authGate").classList.add("hidden");
             document.getElementById("dashContent").classList.add("hidden");
             return;
@@ -454,13 +485,18 @@ export function renderWebAppHtml(): string {
     }
 
     let lastScannedCandidates = [];
+    let lastScanNextPage = null;
 
-    function renderCandidateChecklistHtml(candidates, prefix) {
+    function renderCandidateChecklistHtml(candidates, prefix, preserveCheckedKeys) {
       if (!candidates || candidates.length === 0) {
         return '<div style="padding:14px 4px;color:var(--muted);font-size:13px;">未扫描到包含 <code>.github/workflows/*.yml</code> 的仓库（可稍后去精选签到广场 Fork 模板）。</div>';
       }
       return candidates.map((c, idx) => {
-        const checked = (!c.alreadyManaged && !c.likelyCi) ? "checked" : "";
+        const key = c.repo + "#" + c.workflowFile;
+        const isChecked = preserveCheckedKeys
+          ? preserveCheckedKeys.has(key)
+          : (!c.alreadyManaged && !c.likelyCi);
+        const checked = isChecked ? "checked" : "";
         const tag = c.alreadyManaged
           ? '<span class="badge ok">✅ 已纳管</span>'
           : (c.likelyCi ? '<span class="badge">⚙️ CI/构建</span>' : '<span class="badge warn">➕ 待纳管</span>');
@@ -472,6 +508,44 @@ export function renderWebAppHtml(): string {
           tag +
         '</label>';
       }).join("");
+    }
+
+    async function loadMoreDiscoverCandidates(prefix) {
+      if (!lastScanNextPage) return;
+      const btnId = prefix === "boot" ? "bootScanMoreBtn" : "modalScanMoreBtn";
+      const wrapId = prefix === "boot" ? "bootScanMoreWrap" : "modalScanMoreWrap";
+      const listId = prefix === "boot" ? "bootScanList" : "modalScanList";
+      const btn = document.getElementById(btnId);
+      if (btn) { btn.disabled = true; btn.textContent = "⏳ 正在加载第 " + lastScanNextPage + " 页..."; }
+      try {
+        const prevChecked = new Set();
+        document.querySelectorAll("." + prefix + "-chk:checked").forEach(el => {
+          const c = lastScannedCandidates[Number(el.getAttribute("data-idx"))];
+          if (c) prevChecked.add(c.repo + "#" + c.workflowFile);
+        });
+        const existingKeys = new Set(lastScannedCandidates.map(c => c.repo + "#" + c.workflowFile));
+        const res = await apiFetch("/api/discover?page=" + lastScanNextPage + "&perPage=15");
+        const added = (res.candidates || []).filter(c => !existingKeys.has(c.repo + "#" + c.workflowFile));
+        for (const c of added) {
+          lastScannedCandidates.push(c);
+          if (!c.alreadyManaged && !c.likelyCi) prevChecked.add(c.repo + "#" + c.workflowFile);
+        }
+        lastScanNextPage = res.hasMore ? res.nextPage : null;
+        const listEl = document.getElementById(listId);
+        if (listEl) listEl.innerHTML = renderCandidateChecklistHtml(lastScannedCandidates, prefix, prevChecked);
+        const wrapEl = document.getElementById(wrapId);
+        if (wrapEl) {
+          if (lastScanNextPage) {
+            wrapEl.classList.remove("hidden");
+            if (btn) { btn.disabled = false; btn.textContent = "📥 加载第 " + lastScanNextPage + " 页仓库"; }
+          } else {
+            wrapEl.classList.add("hidden");
+          }
+        }
+      } catch (e) {
+        showToast("❌ " + e.message);
+        if (btn) { btn.disabled = false; btn.textContent = "📥 重试加载下一页"; }
+      }
     }
 
     function buildJobsPayloadFromChecked(checkboxClass, cron) {
@@ -512,9 +586,13 @@ export function renderWebAppHtml(): string {
     }
 
     async function runZeroCliBootstrap() {
+      const setupToken = document.getElementById("bootSetupToken").value.trim();
       const githubPat = document.getElementById("bootGhPat").value.trim();
       const botToken = document.getElementById("bootBotToken").value.trim();
       const adminKey = document.getElementById("bootAdminKey").value.trim();
+      if (!setupToken) {
+        return showToast("请先填写初始化令牌（SETUP_TOKEN）");
+      }
       if (!githubPat && !botToken) {
         return showToast("请至少填写 GitHub PAT（推荐）或 Telegram Bot Token 其中一项");
       }
@@ -525,7 +603,7 @@ export function renderWebAppHtml(): string {
         const resp = await fetch("/api/bootstrap", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ githubPat, botToken, adminKey }),
+          body: JSON.stringify({ setupToken, githubPat, botToken, adminKey }),
         });
         const data = await resp.json();
         if (!resp.ok || !data.ok) throw new Error(data.error || ("HTTP " + resp.status));
@@ -540,9 +618,18 @@ export function renderWebAppHtml(): string {
         if (githubPat) {
           document.getElementById("bootFormArea").classList.add("hidden");
           showToast("✅ 初始化成功！正在自动扫描你的 GitHub 仓库...");
-          const disc = await apiFetch("/api/discover");
+          const disc = await apiFetch("/api/discover?page=1&perPage=15");
           lastScannedCandidates = disc.candidates || [];
+          lastScanNextPage = disc.hasMore ? disc.nextPage : null;
           document.getElementById("bootScanList").innerHTML = renderCandidateChecklistHtml(lastScannedCandidates, "boot");
+          const moreWrap = document.getElementById("bootScanMoreWrap");
+          const moreBtn = document.getElementById("bootScanMoreBtn");
+          if (lastScanNextPage) {
+            moreWrap.classList.remove("hidden");
+            moreBtn.textContent = "📥 加载第 " + lastScanNextPage + " 页仓库";
+          } else {
+            moreWrap.classList.add("hidden");
+          }
           document.getElementById("bootScanPanel").classList.remove("hidden");
         } else {
           showToast("✅ Bot 已绑定！请点击绿色按钮去 Telegram 点 Start 认主");
@@ -651,10 +738,10 @@ export function renderWebAppHtml(): string {
             (summaryBlock ? '<div style="margin-top:10px;">' + summaryBlock + '</div>' : '') +
           '</div>' +
           '<div class="card-actions">' +
-            '<button class="btn sm primary" onclick="triggerJob(\\'' + esc(j.id) + '\\')">⚡ 立即运行</button>' +
-            '<button class="btn sm" onclick="viewJobLog(\\'' + esc(j.id) + '\\', \\'' + esc(j.name) + '\\')">📜 查看日志</button>' +
-            '<button class="btn sm" onclick="toggleJob(\\'' + esc(j.id) + '\\')">' + (isPaused ? '▶️ 恢复定时' : '⏸️ 暂停定时') + '</button>' +
-            '<button class="btn sm danger" onclick="deleteJob(\\'' + esc(j.id) + '\\')">🗑️ 移除</button>' +
+            '<button class="btn sm primary" data-job-action="trigger" data-job-id="' + esc(j.id) + '">⚡ 立即运行</button>' +
+            '<button class="btn sm" data-job-action="logs" data-job-id="' + esc(j.id) + '" data-job-name="' + esc(j.name) + '">📜 查看日志</button>' +
+            '<button class="btn sm" data-job-action="toggle" data-job-id="' + esc(j.id) + '">' + (isPaused ? '▶️ 恢复定时' : '⏸️ 暂停定时') + '</button>' +
+            '<button class="btn sm danger" data-job-action="delete" data-job-id="' + esc(j.id) + '">🗑️ 移除</button>' +
           '</div>' +
         '</div>';
       });
@@ -665,6 +752,18 @@ export function renderWebAppHtml(): string {
       document.getElementById("kpiOther").textContent = other;
       document.getElementById("jobsGrid").innerHTML = cards.join("") || '<p style="color:var(--muted)">暂无任务，点击左上角「纳管新仓库」或去精选广场一键导入吧！</p>';
     }
+
+    document.getElementById("jobsGrid").addEventListener("click", (ev) => {
+      const btn = ev.target.closest("[data-job-action]");
+      if (!btn) return;
+      const action = btn.getAttribute("data-job-action");
+      const jobId = btn.getAttribute("data-job-id") || "";
+      const jobName = btn.getAttribute("data-job-name") || jobId;
+      if (action === "trigger") triggerJob(jobId);
+      else if (action === "logs") viewJobLog(jobId, jobName);
+      else if (action === "toggle") toggleJob(jobId);
+      else if (action === "delete") deleteJob(jobId);
+    });
 
     async function triggerJob(jobId) {
       if (!jobId && !confirm("确认立即触发全部已启用的任务吗？")) return;
@@ -725,9 +824,10 @@ export function renderWebAppHtml(): string {
 
     async function runKeepAlive() {
       try {
-        showToast("🛡️ 正在巡检全部仓库 60 天休眠状态...");
+        showToast("🛡️ 正在巡检仓库 60 天休眠状态...");
         const res = await apiFetch("/api/keepalive", { method: "POST" });
-        showToast("🛡️ 已巡检 " + res.checkedCount + " 个工作流，唤醒 " + res.rescued.length + " 个");
+        const suffix = res.remainingCount > 0 ? "（剩余 " + res.remainingCount + " 个将分批继续）" : "";
+        showToast("🛡️ 已巡检 " + res.checkedCount + "/" + (res.totalTargets ?? res.checkedCount) + " 个工作流，唤醒 " + res.rescued.length + " 个" + suffix);
       } catch (e) { showToast("❌ " + e.message); }
     }
 
@@ -753,7 +853,7 @@ export function renderWebAppHtml(): string {
           : '';
         openTextModal(
           "🤖 AI 配置方案预览",
-          "<b>识别结果：</b>" + esc(res.plan.summary) + "<br/><br/>" + (acts || res.plan.adviceHtml || "") + confirmBtn,
+          "<b>识别结果：</b>" + esc(res.plan.summary) + "<br/><br/>" + (acts || (res.plan.adviceHtml || "").replace(/\\n/g, "<br/>")) + confirmBtn,
           ""
         );
       } catch (e) { showToast("❌ " + e.message); }
@@ -777,21 +877,25 @@ export function renderWebAppHtml(): string {
     async function scanReposModal() {
       try {
         showToast("🔍 正在扫描你 GitHub 账号下的工作流...");
-        const res = await apiFetch("/api/discover");
+        const res = await apiFetch("/api/discover?page=1&perPage=15");
         lastScannedCandidates = res.candidates || [];
-        const checklist = renderCandidateChecklistHtml(lastScannedCandidates, "modal");
-        const footer = lastScannedCandidates.length > 0
-          ? '<div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;justify-content:space-between;margin-top:14px;padding-top:12px;border-top:1px solid var(--border);">' +
-              '<div style="display:flex;align-items:center;gap:8px;">' +
-                '<span style="font-size:12.5px;color:var(--muted);">批量定时：</span>' +
-                '<input id="modalBatchCron" class="input" style="width:130px;padding:6px 10px;" value="30 8 * * *" />' +
-                '<a href="javascript:void(0)" style="font-size:12px;" onclick="toggleBatchChecks(\\'recommended\\')">全选推荐</a>' +
-                '<a href="javascript:void(0)" style="font-size:12px;" onclick="toggleBatchChecks(\\'none\\')">清空</a>' +
-              '</div>' +
-              '<button class="btn primary sm" onclick="submitBatchFromModal()">🚀 一键批量纳管勾选仓库</button>' +
-            '</div>'
-          : '';
-        openTextModal("🔍 自动发现的 GitHub Actions 仓库（勾选一键批量接入）", checklist + footer, "");
+        lastScanNextPage = res.hasMore ? res.nextPage : null;
+        const checklist = '<div id="modalScanList">' + renderCandidateChecklistHtml(lastScannedCandidates, "modal") + '</div>';
+        const moreBtnHtml =
+          '<div id="modalScanMoreWrap" class="' + (lastScanNextPage ? '' : 'hidden') + '" style="margin-top:10px;text-align:center;">' +
+            '<button id="modalScanMoreBtn" class="btn sm" onclick="loadMoreDiscoverCandidates(\\'modal\\')">📥 加载第 ' + (lastScanNextPage || 2) + ' 页仓库</button>' +
+          '</div>';
+        const footer =
+          '<div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;justify-content:space-between;margin-top:14px;padding-top:12px;border-top:1px solid var(--border);">' +
+            '<div style="display:flex;align-items:center;gap:8px;">' +
+              '<span style="font-size:12.5px;color:var(--muted);">批量定时：</span>' +
+              '<input id="modalBatchCron" class="input" style="width:130px;padding:6px 10px;" value="30 8 * * *" />' +
+              '<a href="javascript:void(0)" style="font-size:12px;" onclick="toggleBatchChecks(\\'recommended\\')">全选推荐</a>' +
+              '<a href="javascript:void(0)" style="font-size:12px;" onclick="toggleBatchChecks(\\'none\\')">清空</a>' +
+            '</div>' +
+            '<button class="btn primary sm" onclick="submitBatchFromModal()">🚀 一键批量纳管勾选仓库</button>' +
+          '</div>';
+        openTextModal("🔍 自动发现的 GitHub Actions 仓库（勾选一键批量接入）", checklist + moreBtnHtml + footer, "");
       } catch (e) { showToast("❌ " + e.message); }
     }
 

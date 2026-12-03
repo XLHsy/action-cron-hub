@@ -33,9 +33,11 @@ Deploy https://github.com/XLHsy/action-cron-hub to my Cloudflare account. Read A
 
 ### Option 2: 3-Step Browser Setup (Zero Local CLI)
 
-1. **Click Deploy**: Click **`Deploy to Cloudflare`** above — Cloudflare clones the repo, creates `STATE_KV`, and deploys `https://action-cron-hub.<your-subdomain>.workers.dev`.  
+1. **Click Deploy**: Click **`Deploy to Cloudflare`** above — Cloudflare clones the repo, auto-provisions `STATE_KV` (no `id` is set in `wrangler.jsonc`), and deploys `https://action-cron-hub.<your-subdomain>.workers.dev`.  
    *(You can also open [**`@actioncronbot`**](https://t.me/actioncronbot) on Telegram first to explore curated actions, convert schedules to cron, or verify your deployed URL.)*
 2. **Paste Credentials on One Page**: Open your deployed Worker URL:
+   - Under Cloudflare Dashboard → Workers → `action-cron-hub` → **Settings → Variables and Secrets**, add a **Secret** named `ENC_KEY` (any 32+ random characters; stays in Wrangler Secrets and is never written to KV);
+   - Enter the **setup token** (prevents anyone else from initializing your instance): either add a `SETUP_TOKEN` secret in the same panel or copy the `setup_token` entry printed to Workers → **Logs** after your first click on Activate;
    - Paste your **GitHub Fine-grained PAT** (`Actions: Read and write` only);
    - **Telegram Bot Token is optional** — paste it alongside your PAT to enable Telegram notifications right away, or leave it blank to go straight into the Web Console and bind Telegram anytime later (you can also fill only Bot Token to complete setup entirely inside Telegram `/setup`).
 3. **Batch-Import Repositories in 1 Click**: The setup screen automatically scans your GitHub workflows, pre-selects non-CI tasks with checkboxes, and imports all selected repositories in a single click.
@@ -53,12 +55,12 @@ cd action-cron-hub
 npm install
 
 npx wrangler login
-npx wrangler kv namespace create STATE_KV
 ```
-Copy the returned `id` into [`wrangler.jsonc`](./wrangler.jsonc) (`kv_namespaces[0].id`).
+No manual KV step: `STATE_KV` in [`wrangler.jsonc`](./wrangler.jsonc) has no `id`, so the first `npm run deploy` auto-provisions and binds it, and later deploys reuse the same namespace.
 
 #### 3. Set Secrets & Deploy
 ```bash
+npx wrangler secret put ENC_KEY
 npx wrangler secret put GITHUB_PAT
 npx wrangler secret put TRIGGER_SECRET
 # Optional — configure when using Telegram notifications & bot panel:

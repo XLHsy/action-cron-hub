@@ -115,6 +115,7 @@ describe("Scheduler State Machine & Telegram Interactive Console", () => {
             {
               id: 101,
               head_branch: "main",
+              event: "workflow_dispatch",
               status: "completed",
               conclusion: "success",
               html_url: "https://github.com/demo/fast-repo/actions/runs/101",
@@ -132,6 +133,7 @@ describe("Scheduler State Machine & Telegram Interactive Console", () => {
             ? {
                 id: 202,
                 head_branch: "main",
+                event: "workflow_dispatch",
                 status: slowCompleted ? "completed" : "in_progress",
                 conclusion: slowCompleted ? "success" : null,
                 html_url: "https://github.com/demo/slow-repo/actions/runs/202",
@@ -144,6 +146,7 @@ describe("Scheduler State Machine & Telegram Interactive Console", () => {
                   {
                     id: 202,
                     head_branch: "main",
+                    event: "workflow_dispatch",
                     status: "in_progress",
                     conclusion: null,
                     html_url: "https://github.com/demo/slow-repo/actions/runs/202",
@@ -258,6 +261,7 @@ describe("Scheduler State Machine & Telegram Interactive Console", () => {
             {
               id: 777,
               head_branch: "main",
+              event: "workflow_dispatch",
               status: "completed",
               conclusion: "failure",
               html_url: "https://github.com/demo/flaky-repo/actions/runs/777",
@@ -276,6 +280,7 @@ describe("Scheduler State Machine & Telegram Interactive Console", () => {
         return Response.json({
           id: 777,
           head_branch: "main",
+          event: "workflow_dispatch",
           status: "completed",
           conclusion: phase === "recovered" ? "success" : "failure",
           html_url: "https://github.com/demo/flaky-repo/actions/runs/777",
