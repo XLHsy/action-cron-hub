@@ -197,14 +197,21 @@ export interface WizardSessionState {
   pendingAiPlan?: AiConfigPlan;
 }
 
+export type JobConfigInput = Omit<JobConfig, "name"> & { name?: string };
+
 export type AiConfigAction =
-  | { type: "upsert_job"; job: JobConfig }
+  | {
+      type: "upsert_job";
+      job: JobConfigInput;
+      expected?: { mode: "insert" } | { mode: "update"; jobId: string; previous: Partial<JobConfig> };
+    }
   | { type: "update_cron"; jobId: string; jobName: string; oldCron: string; newCron: string }
   | { type: "pause_job"; jobId: string; jobName: string }
   | { type: "resume_job"; jobId: string; jobName: string }
   | { type: "remove_job"; jobId: string; jobName: string };
 
 export interface AiConfigPlan {
+  planId?: string;
   engine: "llm" | "builtin-nlp";
   summary: string;
   actions: AiConfigAction[];
