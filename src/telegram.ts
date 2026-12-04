@@ -1,4 +1,4 @@
-import { applyAiConfigPlan, planConfigFromNaturalLanguage } from "./ai-config";
+import { AI_DONE_KV_PREFIX, AI_DONE_TTL_SECONDS, AI_PLAN_KV_PREFIX, AI_PLAN_TTL_SECONDS, AiPlanConflictError, AiPlanValidationError, applyAiConfigPlan, buildDeterministicUpsertPlan, parseNaturalTimeToCron, planConfigFromNaturalLanguage } from "./ai-config";
 import { CATALOG_CATEGORIES, RECOMMENDED_ACTIONS } from "./catalog";
 import {
   DYNAMIC_JOBS_KV_KEY,
@@ -377,55 +377,149 @@ async function renderSetupWizardHome(
   };
 }
 
-function renderAiPlanCard(plan: AiConfigPlan): {
+async function saveTelegramAiPlan(env: AppEnv, chatId: string, plan: AiConfigPlan): Promise<void> {
+  if (!plan.planId || plan.actions.length === 0) return;
+  await env.STATE_KV.put(`${AI_PLAN_KV_PREFIX}${plan.planId}`, JSON.stringify({ ...plan, chatId }), { expirationTtl: AI_PLAN_TTL_SECONDS });
+}
+
+function escapeAiCardText(value: string, limit: number): string {
+  let output = "", consumed = 0;
+  for (const character of value) {
+    const escaped = escapeHtml(character);
+    consumed += character.length;
+    if (output.length + escaped.length + (consumed < value.length ? 1 : 0) > limit) return `${output}…`;
+    output += escaped;
+  }
+  return output;
+}
+
+function aiPlanActionRow(act: AiConfigPlan["actions"][number], nameLimit: number) {
+  const id = act.type === "upsert_job" ? act.job.id : act.jobId;
+  const name = (act.type === "upsert_job" ? act.job.name : act.jobName)?.replace(/\s+/g, " ").trim();
+  const target = `<b>${escapeAiCardText(name || id, nameLimit)}</b> [${escapeHtml(id)}]`;
+  if (act.type === "upsert_job") {
+    const j = act.job;
+    const details = [`   └ ${j.repo} · ${j.workflow} · ${j.cron}`];
+    const acceptedName = j.name?.trim();
+    if (acceptedName) details.push(`   name=${acceptedName}`);
+    for (const key of ["ref", "timezone", "maxRetries", "timeoutMinutes", "enabled", "keepAlive", "inputs", "extractRegex"] as const) {
+      const value = j[key];
+      if (value !== undefined) details.push(`   ${key}=${key === "inputs" ? JSON.stringify(value) : String(value)}`);
+    }
+    return { heading: `• ➕ 纳管 ${target}`, details };
+  }
+  if (act.type === "update_cron") {
+    return { heading: `• ⏱ 改时 ${target}`, details: [`   └ ${act.oldCron} → ${act.newCron}`] };
+  }
+  if (act.type === "pause_job") return { heading: `• ⏸️ 暂停定时：${target}`, details: [] };
+  if (act.type === "resume_job") return { heading: `• ▶️ 恢复定时：${target}`, details: [] };
+  return { heading: `• 🗑️ 移除任务：${target}`, details: [] };
+}
+
+function escapeAiDetailChunks(value: string, limit: number): string[] {
+  const chunks: string[] = [];
+  let chunk = "";
+  for (const character of value) {
+    const escaped = escapeHtml(character);
+    if (chunk.length + escaped.length > limit) {
+      chunks.push(chunk);
+      chunk = "";
+    }
+    chunk += escaped;
+  }
+  chunks.push(chunk);
+  return chunks;
+}
+
+function renderAiPlanCard(plan: AiConfigPlan, requestedPage = 0): {
   html: string;
   markup: TelegramInlineKeyboardMarkup;
+  pageCount: number;
 } {
   const engineBadge = plan.engine === "llm" ? "🧠 LLM 规划" : "⚡ 内置智能解析";
   const lines = [
     `🤖 <b>AI 配置助手 · ${engineBadge}</b>`,
-    `📌 <b>识别结果</b>：${escapeHtml(plan.summary)}`,
+    `📌 <b>识别结果</b>：${escapeAiCardText(plan.summary, 250)}`,
   ];
+  const pid = plan.planId || "";
+  const cancel = { text: "❌ 放弃修改", callback_data: `ai:cancel:${pid}` };
+  const confirm = { text: "✅ 确认应用变更", callback_data: `ai:apply:${pid}` };
+  const keyboard: TelegramInlineKeyboardButton[][] = [];
+  let pageCount = 1;
 
-  if (plan.actions.length > 0) {
+  if (plan.actions.length) {
     lines.push("", `📝 <b>待确认变更（共 ${plan.actions.length} 项）：</b>`);
-    for (const act of plan.actions) {
-      if (act.type === "upsert_job") {
-        lines.push(
-          `• ➕ 纳管 <b>${escapeHtml(act.job.name)}</b> [<code>${escapeHtml(act.job.id)}</code>]\n   └ <code>${escapeHtml(act.job.repo)}</code> · <code>${escapeHtml(act.job.workflow)}</code> · <code>${escapeHtml(act.job.cron)}</code>`,
-        );
-      } else if (act.type === "update_cron") {
-        lines.push(
-          `• ⏱ 改时 <b>${escapeHtml(act.jobName)}</b>：<code>${escapeHtml(act.oldCron)}</code> → <code>${escapeHtml(act.newCron)}</code>`,
-        );
-      } else if (act.type === "pause_job") {
-        lines.push(`• ⏸️ 暂停定时：<b>${escapeHtml(act.jobName)}</b>`);
-      } else if (act.type === "resume_job") {
-        lines.push(`• ▶️ 恢复定时：<b>${escapeHtml(act.jobName)}</b>`);
-      } else if (act.type === "remove_job") {
-        lines.push(`• 🗑️ 移除任务：<b>${escapeHtml(act.jobName)}</b>`);
+    const budget = TELEGRAM_MAX_CHUNK_CHARS - lines.join("\n").length - 1;
+    const renderRows = (limit: number) => plan.actions.map((act) => {
+      const row = aiPlanActionRow(act, limit);
+      return [row.heading, ...row.details.map(escapeHtml)].join("\n");
+    }).join("\n");
+    const full = renderRows(72);
+    const compact = full.length > budget ? renderRows(1) : full;
+    if (compact.length <= budget) {
+      const nameLimit = Math.min(72, 1 + Math.floor((budget - compact.length) / plan.actions.length));
+      lines.push(full.length <= budget ? full : renderRows(nameLimit));
+      keyboard.push([confirm, cancel]);
+    } else {
+      const pageBudget = budget - 40;
+      const pages: string[] = [];
+      let page = "";
+      const append = (segment: string) => {
+        if (page && page.length + 1 + segment.length > pageBudget) {
+          pages.push(page);
+          page = "";
+        }
+        page = page ? `${page}\n${segment}` : segment;
+      };
+
+      for (const act of plan.actions) {
+        let row = aiPlanActionRow(act, 72);
+        if (row.heading.length > pageBudget) row = aiPlanActionRow(act, 1);
+        if (row.heading.length > pageBudget) {
+          lines.push("⚠️ 任务 ID 超出 Telegram 单页容量，请在网页控制台预览并确认。");
+          return { html: lines.join("\n"), markup: { inline_keyboard: [[cancel]] }, pageCount: 1 };
+        }
+        const segments = [row.heading, ...row.details.flatMap((detail) => escapeAiDetailChunks(detail, pageBudget))];
+        const whole = segments.join("\n");
+        if (whole.length <= pageBudget) append(whole);
+        else {
+          if (page) { pages.push(page); page = ""; }
+          segments.forEach(append);
+        }
       }
+      if (page) pages.push(page);
+      pageCount = pages.length;
+      const index = requestedPage < pageCount ? requestedPage : 0;
+      lines.push(`第 ${index + 1}/${pageCount} 页`, pages[index]!);
+      const nav: TelegramInlineKeyboardButton[] = [];
+      if (index > 0) nav.push({ text: "⬅️ 上一页", callback_data: `ai:page:${pid}:${index - 1}` });
+      if (index + 1 < pageCount) nav.push({ text: "下一页 ➡️", callback_data: `ai:page:${pid}:${index + 1}` });
+      if (nav.length) keyboard.push(nav);
+      keyboard.push(index + 1 === pageCount ? [confirm, cancel] : [cancel]);
     }
+  } else {
+    keyboard.push([{ text: "🎛️ 返回控制中心", callback_data: "panel:home" }]);
   }
 
   if (plan.adviceHtml) {
-    lines.push("", plan.adviceHtml);
+    const rem = TELEGRAM_MAX_CHUNK_CHARS - lines.join("\n").length - 2;
+    if (rem > 20 && plan.engine === "llm") {
+      if (/[<>]/.test(plan.adviceHtml)) {
+        lines.push("", escapeAiCardText(plan.adviceHtml, rem));
+      } else if (plan.adviceHtml.length <= rem) {
+        lines.push("", plan.adviceHtml);
+      } else {
+        let cut = Math.max(0, rem - 1);
+        const lastAmp = plan.adviceHtml.lastIndexOf("&", cut - 1);
+        if (lastAmp >= 0 && plan.adviceHtml.indexOf(";", lastAmp) >= cut) cut = lastAmp;
+        lines.push("", `${plan.adviceHtml.slice(0, cut)}…`);
+      }
+    } else if (rem > 20 && plan.adviceHtml.length <= rem) {
+      lines.push("", plan.adviceHtml);
+    }
   }
 
-  const keyboard: TelegramInlineKeyboardButton[][] =
-    plan.actions.length > 0
-      ? [
-          [
-            { text: "✅ 确认应用变更", callback_data: "ai:apply" },
-            { text: "❌ 放弃修改", callback_data: "ai:cancel" },
-          ],
-        ]
-      : [[{ text: "🎛️ 返回控制中心", callback_data: "panel:home" }]];
-
-  return {
-    html: lines.join("\n"),
-    markup: { inline_keyboard: keyboard },
-  };
+  return { html: lines.join("\n"), markup: { inline_keyboard: keyboard }, pageCount };
 }
 
 async function renderHomeDashboardHtml(
@@ -907,6 +1001,8 @@ export async function processTelegramCallback(
     const candidates = scan.candidates;
 
     const session = await loadWizardSession(env);
+    session.step = undefined;
+    session.selectedCandidate = undefined;
     session.scanCandidates = candidates;
     session.scanPage = scan.page;
     session.scanHasMore = scan.hasMore;
@@ -1315,6 +1411,7 @@ export async function processTelegramCallback(
   if (data === "wiz:cancel") {
     const session = await loadWizardSession(env);
     session.step = undefined;
+    session.selectedCandidate = undefined;
     await saveWizardSession(env, session);
     await answerCallbackToast(env, cb.id, "已取消");
     const wiz = await renderSetupWizardHome(env);
@@ -1329,16 +1426,52 @@ export async function processTelegramCallback(
   }
 
   // ===== AI PLAN CONFIRMATION (`ai:*`) =====
-  if (data === "ai:apply") {
-    const session = await loadWizardSession(env);
-    const plan = session.pendingAiPlan;
-    if (!plan || plan.actions.length === 0) {
-      await answerCallbackToast(env, cb.id, "没有待应用的变更方案", true);
+  if (data.startsWith("ai:page:")) {
+    const match = /^ai:page:([A-Za-z0-9_-]{8,64}):(\d{1,9})$/.exec(data);
+    if (!match) { await answerCallbackToast(env, cb.id, "无效的方案页码", true); return; }
+    const pid = match[1]!, page = Number(match[2]);
+    const done = await env.STATE_KV.get<{ status?: string }>(`${AI_DONE_KV_PREFIX}${pid}`, "json");
+    const plan = await env.STATE_KV.get<AiConfigPlan & { chatId?: string }>(`${AI_PLAN_KV_PREFIX}${pid}`, "json");
+    if (done?.status || !plan || plan.planId !== pid || !plan.actions.length ||
+        (plan.chatId && plan.chatId !== chatId) || nowMs - plan.createdAtMs > AI_PLAN_TTL_SECONDS * 1000) {
+      await answerCallbackToast(env, cb.id, "该变更方案已结束或过期，请重新发送指令", true);
       return;
     }
-    const applied = await applyAiConfigPlan(env, plan);
-    session.pendingAiPlan = undefined;
-    await saveWizardSession(env, session);
+    const card = renderAiPlanCard(plan, page);
+    if (page >= card.pageCount) { await answerCallbackToast(env, cb.id, "无效的方案页码", true); return; }
+    await answerCallbackToast(env, cb.id);
+    await editOrSendTelegramPanel({ env, chatId, messageId, html: card.html, replyMarkup: card.markup });
+    return;
+  }
+  if (data === "ai:apply" || data === "ai:cancel") { await answerCallbackToast(env, cb.id, "旧版按钮已失效，请重新发送指令", true); return; }
+  if (data.startsWith("ai:apply:")) {
+    const pid = data.slice(9).trim();
+    const done = pid ? await env.STATE_KV.get<{ status?: string }>(`${AI_DONE_KV_PREFIX}${pid}`, "json") : null;
+    if (done?.status === "cancelled" || done?.status === "rejected") { await answerCallbackToast(env, cb.id, "该变更方案已放弃或已失效，请重新发送指令", true); return; }
+    let applied: { appliedCount: number; alreadyApplied: boolean } = { appliedCount: 0, alreadyApplied: done?.status === "applied" };
+    if (!applied.alreadyApplied) {
+      const plan = pid ? await env.STATE_KV.get<AiConfigPlan & { chatId?: string }>(`${AI_PLAN_KV_PREFIX}${pid}`, "json") : null;
+      if (!plan || plan.planId !== pid || plan.actions.length === 0 || (plan.chatId && plan.chatId !== chatId)) {
+        await answerCallbackToast(env, cb.id, "该变更方案已过期或不存在，请重新发送指令", true);
+        return;
+      }
+      try {
+        applied = await applyAiConfigPlan(env, plan);
+      } catch (err) {
+        if (err instanceof AiPlanConflictError || err instanceof AiPlanValidationError) {
+          await env.STATE_KV.put(`${AI_DONE_KV_PREFIX}${pid}`, JSON.stringify({ status: "rejected", atMs: nowMs }), { expirationTtl: AI_DONE_TTL_SECONDS });
+          await answerCallbackToast(env, cb.id, `⚠️ ${err.message}`, true);
+          await editOrSendTelegramPanel({ env, chatId, messageId, html: `⚠️ <b>方案未能应用</b>\n原因：<code>${escapeHtml(err.message)}</code>`, replyMarkup: { inline_keyboard: [[{ text: "🎛️ 返回控制中心", callback_data: "panel:home" }]] } });
+        } else await answerCallbackToast(env, cb.id, "❌ 应用失败，请稍后重试", true);
+        return;
+      }
+    }
+    if (applied.alreadyApplied) {
+      await answerCallbackToast(env, cb.id, "✅ 该配置变更此前已生效");
+      const home = await renderHomeDashboardHtml(env, nowMs);
+      await editOrSendTelegramPanel({ env, chatId, messageId, html: `✅ <b>该配置变更此前已生效</b>\n\n${home.html}`, replyMarkup: buildHomeKeyboard(workerOrigin, env.TRIGGER_SECRET) });
+      return;
+    }
     await answerCallbackToast(env, cb.id, `✅ 已应用 ${applied.appliedCount} 项配置变更！`);
 
     const home = await renderHomeDashboardHtml(env, nowMs);
@@ -1352,10 +1485,14 @@ export async function processTelegramCallback(
     return;
   }
 
-  if (data === "ai:cancel") {
-    const session = await loadWizardSession(env);
-    session.pendingAiPlan = undefined;
-    await saveWizardSession(env, session);
+  if (data.startsWith("ai:cancel:")) {
+    const pid = data.slice(10).trim();
+    const done = pid ? await env.STATE_KV.get<{ status?: string }>(`${AI_DONE_KV_PREFIX}${pid}`, "json") : null;
+    if (done?.status === "applied") { await answerCallbackToast(env, cb.id, "该变更方案已生效，无法放弃", true); return; }
+    if (done?.status === "cancelled" || done?.status === "rejected") { await answerCallbackToast(env, cb.id, "该变更方案此前已放弃或失效"); return; }
+    const plan = pid ? await env.STATE_KV.get<AiConfigPlan & { chatId?: string }>(`${AI_PLAN_KV_PREFIX}${pid}`, "json") : null;
+    if (!plan || plan.planId !== pid || (plan.chatId && plan.chatId !== chatId)) { await answerCallbackToast(env, cb.id, "该变更方案已过期或不存在", true); return; }
+    await env.STATE_KV.put(`${AI_DONE_KV_PREFIX}${pid}`, JSON.stringify({ status: "cancelled", atMs: nowMs }), { expirationTtl: AI_DONE_TTL_SECONDS });
     await answerCallbackToast(env, cb.id, "已放弃本次变更");
     const home = await renderHomeDashboardHtml(env, nowMs);
     await editOrSendTelegramPanel({
@@ -1803,13 +1940,33 @@ async function handleConversationalInput(params: {
 
   // 5. Wizard Step: Custom Cron for Scanned Repo
   if (session.step === "awaiting_custom_cron" && session.selectedCandidate) {
-    const plan = await planConfigFromNaturalLanguage(
-      `把 ${session.selectedCandidate.repo} 的 ${session.selectedCandidate.workflowFile} 加进来 ${text}`,
-      env,
-    );
-    session.step = undefined;
-    session.pendingAiPlan = plan;
-    await saveWizardSession(env, session);
+    const cron = parseNaturalTimeToCron(text);
+    if (!cron) {
+      await sendTelegramHtml(env, `⚠️ 未能识别有效定时，请回复 5 段标准 Cron（如 <code>45 8 * * *</code>）或中文时间（如 <code>每天早上8点45</code>）：`, chatId, { inline_keyboard: [[{ text: "❌ 取消", callback_data: "wiz:cancel" }]] });
+      return;
+    }
+    const cand = session.selectedCandidate, cfg = await loadHubConfig(env);
+    let plan: AiConfigPlan;
+    try {
+      plan = buildDeterministicUpsertPlan(
+        buildJobFromCandidate(cand, cron, new Set(cfg.jobs.map((j) => j.id))),
+        `新增纳管仓库 ${cand.repo}（${cand.workflowFile}），定时 ${cron}`,
+        cfg,
+      );
+      await saveTelegramAiPlan(env, chatId, plan);
+    } catch (err) {
+      const message = err instanceof AiPlanConflictError || err instanceof AiPlanValidationError
+        ? `⚠️ ${escapeHtml(err.message)}`
+        : "❌ 暂时无法保存变更方案，请重新发送定时以重试。";
+      await sendTelegramHtml(env, message, chatId);
+      return;
+    }
+    try {
+      await saveWizardSession(env, { ...session, step: undefined, selectedCandidate: undefined });
+    } catch {
+      await sendTelegramHtml(env, "❌ 暂时无法保存向导进度，请重新发送定时以重试。", chatId);
+      return;
+    }
     const card = renderAiPlanCard(plan);
     await sendTelegramHtml(env, card.html, chatId, card.markup);
     return;
@@ -1834,8 +1991,7 @@ async function handleConversationalInput(params: {
 
   // 7. Default Free-Text Message -> AI Natural-Language Configuration Assistant!
   const plan = await planConfigFromNaturalLanguage(text, env);
-  session.pendingAiPlan = plan;
-  await saveWizardSession(env, session);
+  await saveTelegramAiPlan(env, chatId, plan);
   const card = renderAiPlanCard(plan);
   await sendTelegramHtml(env, card.html, chatId, card.markup);
 }
@@ -1879,7 +2035,9 @@ export async function processTelegramCommand(
   }
 
   if (cmd === "/ai") {
-    const prompt = args.join(" ").trim();
+    const m = /^\s*\/ai(?:@\S+)?(?:\s|$)/i.exec(commandText);
+    const rawPrompt = m ? commandText.slice(m[0].length) : "";
+    const prompt = rawPrompt.trim() ? rawPrompt : "";
     if (!prompt) {
       await sendTelegramHtml(
         env,
@@ -1889,9 +2047,7 @@ export async function processTelegramCommand(
       return;
     }
     const plan = await planConfigFromNaturalLanguage(prompt, env);
-    const session = await loadWizardSession(env);
-    session.pendingAiPlan = plan;
-    await saveWizardSession(env, session);
+    await saveTelegramAiPlan(env, chatId, plan);
     const card = renderAiPlanCard(plan);
     await sendTelegramHtml(env, card.html, chatId, card.markup);
     return;

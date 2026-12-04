@@ -832,9 +832,19 @@ export function renderWebAppHtml(): string {
     }
 
     let pendingWebAiPlan = null;
+    let webAiPlanSeq = 0;
+    let textModalSeq = 0;
+    let webAiApplyBusy = false;
+    let aiDraftRev = 0;
+    document.getElementById("aiPromptInput")?.addEventListener("input", () => { aiDraftRev += 1; });
     async function submitAiPrompt() {
-      const prompt = document.getElementById("aiPromptInput").value.trim();
-      if (!prompt) return showToast("请输入一句配置指令");
+      const draftRev = ++aiDraftRev;
+      const prompt = document.getElementById("aiPromptInput").value;
+      if (!prompt.trim()) return showToast("请输入一句配置指令");
+      const seq = ++webAiPlanSeq;
+      const startModalSeq = textModalSeq;
+      const draft = prompt;
+      pendingWebAiPlan = null;
       try {
         showToast("🤖 AI 正在解析配置意图...");
         const res = await apiFetch("/api/ai/plan", {
@@ -842,36 +852,62 @@ export function renderWebAppHtml(): string {
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ prompt }),
         });
-        pendingWebAiPlan = res.plan;
+        if (seq !== webAiPlanSeq || textModalSeq !== startModalSeq) return;
         const acts = (res.plan.actions || []).map(a => {
-          if (a.type === "upsert_job") return "➕ 纳管 <b>" + esc(a.job.name) + "</b> (" + esc(a.job.repo) + " · " + esc(a.job.cron) + ")";
+          if (a.type === "upsert_job") {
+            const j = a.job;
+            const details = ["ref", "timezone", "enabled", "keepAlive", "maxRetries", "timeoutMinutes", "inputs", "extractRegex"]
+              .filter(key => j[key] !== undefined)
+              .map(key => key + "=" + esc(key === "inputs" ? JSON.stringify(j[key]) : String(j[key])));
+            return "➕ 纳管 <b>" + esc(j.name?.trim() || j.id) + "</b> (" + esc(j.repo) + " · " +
+              esc(j.workflow) + " · " + esc(j.cron) + ")" +
+              (details.length ? "<br/><code>" + details.join("</code> · <code>") + "</code>" : "");
+          }
           if (a.type === "update_cron") return "⏱ 改时 <b>" + esc(a.jobName) + "</b>: <code>" + esc(a.oldCron) + "</code> → <code>" + esc(a.newCron) + "</code>";
           return "• " + esc(a.type) + ": <b>" + esc(a.jobName || "") + "</b>";
         }).join("<br/>");
+        const rawAdvice = res.plan.adviceHtml || "";
+        const advice = rawAdvice
+          ? (res.plan.engine === "llm" && /[<>]/.test(rawAdvice) ? esc(rawAdvice) : rawAdvice).replace(/\\n/g, "<br/>")
+          : "";
         const confirmBtn = (res.plan.actions || []).length > 0
-          ? '<div style="margin-top:14px;"><button class="btn primary" onclick="applyWebAiPlan()">✅ 确认应用变更</button></div>'
+          ? '<div style="margin-top:14px;"><button id="webAiApplyBtn" class="btn primary" data-plan-id="' + esc(res.plan.planId || "") + '">✅ 确认应用变更</button></div>'
           : '';
         openTextModal(
           "🤖 AI 配置方案预览",
-          "<b>识别结果：</b>" + esc(res.plan.summary) + "<br/><br/>" + (acts || (res.plan.adviceHtml || "").replace(/\\n/g, "<br/>")) + confirmBtn,
+          "<b>识别结果：</b>" + esc(res.plan.summary) + "<br/><br/>" + [acts, advice].filter(Boolean).join("<br/><br/>") + confirmBtn,
           ""
         );
-      } catch (e) { showToast("❌ " + e.message); }
+        pendingWebAiPlan = { plan: res.plan, modalSeq: textModalSeq, draft, draftRev };
+        const btn = document.getElementById("webAiApplyBtn");
+        if (btn) btn.addEventListener("click", () => applyWebAiPlan(btn.getAttribute("data-plan-id") || ""));
+      } catch (e) { if (seq === webAiPlanSeq) showToast("❌ " + e.message); }
     }
 
-    async function applyWebAiPlan() {
-      if (!pendingWebAiPlan) return;
+    async function applyWebAiPlan(clickedPlanId) {
+      const entry = pendingWebAiPlan;
+      if (!entry || !entry.plan) return;
+      if (webAiApplyBusy) return showToast("⏳ 上一笔变更仍在应用中，请稍候");
+      if (clickedPlanId && (entry.plan.planId || "") !== clickedPlanId) return;
+      webAiApplyBusy = true;
+      const btn = document.getElementById("webAiApplyBtn");
+      if (btn) btn.disabled = true;
       try {
-        await apiFetch("/api/ai/apply", {
+        const res = await apiFetch("/api/ai/apply", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ plan: pendingWebAiPlan }),
+          body: JSON.stringify({ plan: entry.plan }),
         });
-        closeModal("textModal");
-        document.getElementById("aiPromptInput").value = "";
-        showToast("✅ AI 配置已生效！");
+        if (pendingWebAiPlan === entry && textModalSeq === entry.modalSeq) closeModal("textModal");
+        const inputEl = document.getElementById("aiPromptInput");
+        if (inputEl && inputEl.value === entry.draft && aiDraftRev === entry.draftRev) inputEl.value = "";
+        showToast(res.alreadyApplied ? "✅ 该配置变更此前已生效" : "✅ AI 配置已生效！");
         loadDashboard(false);
       } catch (e) { showToast("❌ " + e.message); }
+      finally {
+        webAiApplyBusy = false;
+        if (btn && pendingWebAiPlan === entry && textModalSeq === entry.modalSeq) btn.disabled = false;
+      }
     }
 
     async function scanReposModal() {
@@ -1047,6 +1083,8 @@ export function renderWebAppHtml(): string {
     }
 
     function openTextModal(title, richHtml, preText) {
+      textModalSeq += 1;
+      pendingWebAiPlan = null;
       document.getElementById("textModalTitle").textContent = title;
       const htmlEl = document.getElementById("textModalHtml");
       const preEl = document.getElementById("textModalPre");
@@ -1062,7 +1100,10 @@ export function renderWebAppHtml(): string {
       navigator.clipboard.writeText(lastModalRawText).then(() => showToast("📋 已复制到剪贴板"));
     }
 
-    function closeModal(id) { document.getElementById(id).classList.remove("open"); }
+    function closeModal(id) {
+      document.getElementById(id).classList.remove("open");
+      if (id === "textModal") { textModalSeq += 1; webAiPlanSeq += 1; pendingWebAiPlan = null; }
+    }
 
     // Boot
     initDashboardView();

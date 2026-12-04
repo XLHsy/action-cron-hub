@@ -1,4 +1,4 @@
-import { applyAiConfigPlan, planConfigFromNaturalLanguage } from "./ai-config";
+import { AiPlanConflictError, AiPlanValidationError, applyAiConfigPlan, planConfigFromNaturalLanguage } from "./ai-config";
 import { CATALOG_CATEGORIES, RECOMMENDED_ACTIONS } from "./catalog";
 import { loadHubConfig, loadHubState, saveHubState } from "./config";
 import { verifySecretToken } from "./crypto";
@@ -169,17 +169,33 @@ export default {
         }
 
         if (request.method === "POST" && url.pathname === "/api/ai/plan") {
-          const body = (await request.json()) as { prompt?: string };
+          let body: unknown;
+          try { body = await request.json(); } catch { return Response.json({ error: "Invalid JSON body" }, { status: 400 }); }
+          if (!body || typeof body !== "object" || Array.isArray(body) || typeof (body as { prompt?: unknown }).prompt !== "string") {
+            return Response.json({ error: "Missing string field `prompt`" }, { status: 400 });
+          }
           const plan = await planConfigFromNaturalLanguage(
-            body.prompt?.trim() || "",
+            (body as { prompt: string }).prompt,
             effectiveEnv,
           );
           return Response.json({ ok: true, plan });
         }
 
         if (request.method === "POST" && url.pathname === "/api/ai/apply") {
-          const body = (await request.json()) as { plan: AiConfigPlan };
-          const applied = await applyAiConfigPlan(effectiveEnv, body.plan);
+          let raw: unknown;
+          try { raw = await request.json(); } catch { return Response.json({ error: "Invalid JSON body" }, { status: 400 }); }
+          if (!raw || typeof raw !== "object" || Array.isArray(raw) || !(raw as { plan?: unknown }).plan || typeof (raw as { plan?: unknown }).plan !== "object" || Array.isArray((raw as { plan?: unknown }).plan)) {
+            return Response.json({ error: "Missing `plan` object" }, { status: 400 });
+          }
+          const body = raw as { plan: AiConfigPlan };
+          let applied: Awaited<ReturnType<typeof applyAiConfigPlan>>;
+          try {
+            applied = await applyAiConfigPlan(effectiveEnv, body.plan);
+          } catch (err) {
+            if (err instanceof AiPlanValidationError) return Response.json({ error: err.message }, { status: 400 });
+            if (err instanceof AiPlanConflictError) return Response.json({ error: err.message }, { status: 409 });
+            throw err;
+          }
           return Response.json({ ok: true, ...applied });
         }
 
