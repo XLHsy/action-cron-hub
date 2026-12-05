@@ -1,7 +1,7 @@
-import { applyAiConfigPlan, planConfigFromNaturalLanguage } from "./ai-config";
+import { AiPlanConflictError, AiPlanValidationError, applyAiConfigPlan, planConfigFromNaturalLanguage } from "./ai-config";
 import { CATALOG_CATEGORIES, RECOMMENDED_ACTIONS } from "./catalog";
 import { loadHubConfig, loadHubState, saveHubState } from "./config";
-import { verifySecretToken } from "./crypto";
+import { readJsonBody, verifySecretToken } from "./crypto";
 import { discoverUserWorkflows, fetchRunLogTail, getLatestWorkflowRun } from "./github";
 import { handleGuideBotWebhook } from "./guide-bot";
 import { removeManagedJob, upsertManagedJob, upsertManagedJobsBatch } from "./job-store";
@@ -17,8 +17,9 @@ import {
   bindOrRotateTelegramBot,
   bootstrapHubInstance,
   computeBootstrapStatus,
+  ensureBootstrapSetupTokenIssued,
   getSetupTokenSource,
-  loadDynamicSettings,
+  loadDynamicSettingsRaw,
   resolveEffectiveEnv,
 } from "./settings";
 import { handleTelegramWebhook, sendTelegramHtml } from "./telegram";
@@ -26,10 +27,65 @@ import type { AiConfigPlan, AppEnv, JobConfig } from "./types";
 import { renderWebAppHtml } from "./ui";
 import { APP_VERSION } from "./version";
 
-async function checkBearerAuth(request: Request, env: AppEnv): Promise<boolean> {
+const NO_STORE_HEADERS = { "Cache-Control": "no-store" };
+
+const HTML_SECURITY_HEADERS = {
+  "Content-Type": "text/html; charset=utf-8",
+  "Cache-Control": "no-store",
+  "X-Content-Type-Options": "nosniff",
+  "X-Frame-Options": "DENY",
+  "Referrer-Policy": "no-referrer",
+  "Content-Security-Policy":
+    "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+};
+
+async function checkBearerAuth(request: Request, expectedSecret: string | undefined): Promise<boolean> {
   const authHeader = request.headers.get("Authorization") ?? "";
   const token = authHeader.startsWith("Bearer ") ? authHeader.slice(7).trim() : "";
-  return verifySecretToken(token, env.TRIGGER_SECRET);
+  return verifySecretToken(token, expectedSecret);
+}
+
+function readOptionalStringField(
+  body: Record<string, unknown>,
+  key: string,
+): { ok: true; value: string | undefined } | { ok: false; error: string } {
+  const val = body[key];
+  if (val === undefined) return { ok: true, value: undefined };
+  if (typeof val !== "string") {
+    return { ok: false, error: `Field "${key}" must be a string` };
+  }
+  return { ok: true, value: val };
+}
+
+function readOptionalBooleanField(
+  body: Record<string, unknown>,
+  key: string,
+): { ok: true; value: boolean | undefined } | { ok: false; error: string } {
+  const val = body[key];
+  if (val === undefined) return { ok: true, value: undefined };
+  if (typeof val !== "boolean") {
+    return { ok: false, error: `Field "${key}" must be a boolean` };
+  }
+  return { ok: true, value: val };
+}
+
+function readOptionalStringMapField(
+  body: Record<string, unknown>,
+  key: string,
+): { ok: true; value: Record<string, string> | undefined } | { ok: false; error: string } {
+  const val = body[key];
+  if (val === undefined) return { ok: true, value: undefined };
+  if (!val || typeof val !== "object" || Array.isArray(val)) {
+    return { ok: false, error: `Field "${key}" must be a string map object` };
+  }
+  const out: Record<string, string> = {};
+  for (const [k, v] of Object.entries(val as Record<string, unknown>)) {
+    if (typeof v !== "string") {
+      return { ok: false, error: `Field "${key}.${k}" must be a string` };
+    }
+    out[k] = v;
+  }
+  return { ok: true, value: out };
 }
 
 export default {
@@ -44,11 +100,7 @@ export default {
         (url.pathname === "/" || url.pathname === "/ui" || url.pathname === "/init")
       ) {
         return new Response(renderWebAppHtml(), {
-          headers: {
-            "Content-Type": "text/html; charset=utf-8",
-            "Cache-Control": "no-store",
-            "X-Content-Type-Options": "nosniff",
-          },
+          headers: HTML_SECURITY_HEADERS,
         });
       }
 
@@ -71,50 +123,80 @@ export default {
       // Public non-sensitive bootstrap status (enables zero-CLI setup wizard & Guide Bot health probe)
       if (request.method === "GET" && url.pathname === "/api/bootstrap/status") {
         if (isGuideMode) {
-          return Response.json({
-            ok: true,
-            mode: "guide",
-            initialized: true,
-            hasBot: Boolean(env.TG_BOT_TOKEN),
-            hasOwner: false,
-            hasPat: false,
-            hasEncryptionKey: false,
-            needsBootstrap: false,
-            awaitingOwnerClaim: false,
-          });
+          return Response.json(
+            {
+              ok: true,
+              mode: "guide",
+              initialized: true,
+              hasBot: Boolean(env.TG_BOT_TOKEN),
+              hasOwner: false,
+              hasPat: false,
+              hasEncryptionKey: false,
+              hasStaticTriggerSecret: false,
+              needsBootstrap: false,
+              awaitingOwnerClaim: false,
+            },
+            { headers: NO_STORE_HEADERS },
+          );
         }
-        const dyn = await loadDynamicSettings(env);
-        const status = computeBootstrapStatus(env, dyn);
-        return Response.json({
-          ok: true,
-          mode: "hub",
-          ...status,
-          // Tells the setup page where to find the one-time token (never the token itself).
-          setupTokenFrom: status.initialized ? undefined : getSetupTokenSource(env),
-        });
+        const rawDyn = await loadDynamicSettingsRaw(env);
+        await ensureBootstrapSetupTokenIssued(env, rawDyn);
+        const status = computeBootstrapStatus(env, rawDyn);
+        return Response.json(
+          {
+            ok: true,
+            mode: "hub",
+            ...status,
+            // Tells the setup page where to find the one-time token (never the token itself).
+            setupTokenFrom: status.initialized ? undefined : getSetupTokenSource(env),
+          },
+          { headers: NO_STORE_HEADERS },
+        );
       }
 
       // Zero-CLI one-time bootstrap endpoint (requires the one-time setup token; permanently locks once initialized)
       if (request.method === "POST" && url.pathname === "/api/bootstrap") {
         if (isGuideMode) {
-          return Response.json({ error: "Guide mode does not support hub bootstrap" }, { status: 400 });
+          return Response.json(
+            { error: "Guide mode does not support hub bootstrap" },
+            { status: 400, headers: NO_STORE_HEADERS },
+          );
         }
-        const body = (await request.json()) as {
-          setupToken?: string;
-          githubPat?: string;
-          botToken?: string;
-          adminKey?: string;
-        };
+        const bodyRes = await readJsonBody(request, {
+          maxBytes: 16 * 1024,
+          headers: NO_STORE_HEADERS,
+        });
+        if (!bodyRes.ok) {
+          return bodyRes.response;
+        }
+        const setupTokenField = readOptionalStringField(bodyRes.data, "setupToken");
+        const githubPatField = readOptionalStringField(bodyRes.data, "githubPat");
+        const botTokenField = readOptionalStringField(bodyRes.data, "botToken");
+        const adminKeyField = readOptionalStringField(bodyRes.data, "adminKey");
+        const confirmBotReplaceField = readOptionalBooleanField(bodyRes.data, "confirmBotReplace");
+        for (const f of [
+          setupTokenField,
+          githubPatField,
+          botTokenField,
+          adminKeyField,
+          confirmBotReplaceField,
+        ]) {
+          if (!f.ok) {
+            return Response.json({ error: f.error }, { status: 400, headers: NO_STORE_HEADERS });
+          }
+        }
         const res = await bootstrapHubInstance({
           rawEnv: env,
           workerOrigin: url.origin,
-          setupToken: body.setupToken,
-          githubPat: body.githubPat,
-          botToken: body.botToken,
-          customAdminKey: body.adminKey,
+          setupToken: setupTokenField.ok ? setupTokenField.value : undefined,
+          githubPat: githubPatField.ok ? githubPatField.value : undefined,
+          botToken: botTokenField.ok ? botTokenField.value : undefined,
+          customAdminKey: adminKeyField.ok ? adminKeyField.value : undefined,
+          confirmBotReplace: confirmBotReplaceField.ok ? confirmBotReplaceField.value : undefined,
         });
         return Response.json(res, {
           status: res.ok ? 200 : res.setupTokenRequired ? 401 : 400,
+          headers: NO_STORE_HEADERS,
         });
       }
 
@@ -131,9 +213,21 @@ export default {
         if (isGuideMode) {
           return Response.json({ error: "Not available in guide mode" }, { status: 403 });
         }
-        const effectiveEnv = await resolveEffectiveEnv(env);
-        if (!(await checkBearerAuth(request, effectiveEnv))) {
-          return Response.json({ error: "Unauthorized" }, { status: 401 });
+
+        // Fast-reject unauthorized calls before KV reads when static TRIGGER_SECRET is configured.
+        const staticTriggerSecret = env.TRIGGER_SECRET?.trim();
+        if (staticTriggerSecret) {
+          if (!(await checkBearerAuth(request, staticTriggerSecret))) {
+            return Response.json({ error: "Unauthorized" }, { status: 401 });
+          }
+        }
+
+        // Keep read/auth resolution write-free (`allowMigration: false`) to prevent KV 429 on reads.
+        const effectiveEnv = await resolveEffectiveEnv(env, { allowMigration: false });
+        if (!staticTriggerSecret) {
+          if (!(await checkBearerAuth(request, effectiveEnv.TRIGGER_SECRET))) {
+            return Response.json({ error: "Unauthorized" }, { status: 401 });
+          }
         }
 
         if (request.method === "GET" && url.pathname === "/api/dashboard") {
@@ -158,7 +252,11 @@ export default {
             ? Math.min(Math.max(Math.floor(rawPerPage), 1), 18)
             : 15;
           const config = await loadHubConfig(effectiveEnv);
-          const managedKeys = new Set(config.jobs.map((j) => `${j.repo}#${j.workflow}`));
+          const managedKeys = new Set<string>();
+          for (const j of config.jobs) {
+            managedKeys.add(`${j.repo}#${j.workflow}`);
+            managedKeys.add(`${j.repo.toLowerCase()}#${j.workflow}`);
+          }
           const result = await discoverUserWorkflows({
             pat: effectiveEnv.GITHUB_PAT,
             managedKeys,
@@ -169,30 +267,53 @@ export default {
         }
 
         if (request.method === "POST" && url.pathname === "/api/ai/plan") {
-          const body = (await request.json()) as { prompt?: string };
+          const bodyRes = await readJsonBody(request, { maxBytes: 64 * 1024 });
+          if (!bodyRes.ok) return bodyRes.response;
+          if (typeof bodyRes.data.prompt !== "string") {
+            return Response.json({ error: "Missing string field `prompt`" }, { status: 400 });
+          }
           const plan = await planConfigFromNaturalLanguage(
-            body.prompt?.trim() || "",
+            bodyRes.data.prompt,
             effectiveEnv,
           );
           return Response.json({ ok: true, plan });
         }
 
         if (request.method === "POST" && url.pathname === "/api/ai/apply") {
-          const body = (await request.json()) as { plan: AiConfigPlan };
-          const applied = await applyAiConfigPlan(effectiveEnv, body.plan);
+          const bodyRes = await readJsonBody(request, { maxBytes: 128 * 1024 });
+          if (!bodyRes.ok) return bodyRes.response;
+          const planRaw = bodyRes.data.plan;
+          if (!planRaw || typeof planRaw !== "object" || Array.isArray(planRaw)) {
+            return Response.json({ error: "Missing `plan` object" }, { status: 400 });
+          }
+          let applied: Awaited<ReturnType<typeof applyAiConfigPlan>>;
+          try {
+            applied = await applyAiConfigPlan(effectiveEnv, planRaw as AiConfigPlan);
+          } catch (err) {
+            if (err instanceof AiPlanValidationError) return Response.json({ error: err.message }, { status: 400 });
+            if (err instanceof AiPlanConflictError) return Response.json({ error: err.message }, { status: 409 });
+            throw err;
+          }
           return Response.json({ ok: true, ...applied });
         }
 
         if (request.method === "GET" && url.pathname === "/api/logs") {
           const jobId = url.searchParams.get("jobId")?.trim() || "";
-          const lines = Math.min(Math.max(Number(url.searchParams.get("lines") || 25), 5), 60);
+          const rawLinesParam = url.searchParams.get("lines");
+          const parsedLines =
+            rawLinesParam !== null && rawLinesParam.trim() !== ""
+              ? Number(rawLinesParam)
+              : 25;
+          const lines = Number.isFinite(parsedLines)
+            ? Math.min(Math.max(Math.floor(parsedLines), 5), 60)
+            : 25;
           const config = await loadHubConfig(effectiveEnv);
           const job = config.jobs.find((j) => j.id === jobId);
           if (!job) {
             return Response.json({ error: `Job "${jobId}" not found` }, { status: 404 });
           }
           if (!effectiveEnv.GITHUB_PAT) {
-            return Response.json({ error: "Missing GITHUB_PAT secret" }, { status: 500 });
+            return Response.json({ error: "尚未绑定 GITHUB_PAT" }, { status: 400 });
           }
           const run = await getLatestWorkflowRun({
             pat: effectiveEnv.GITHUB_PAT,
@@ -220,14 +341,24 @@ export default {
         }
 
         if (request.method === "POST" && url.pathname === "/api/trigger") {
-          const body =
-            request.headers.get("Content-Type")?.includes("application/json")
-              ? ((await request.json()) as { jobId?: string; inputs?: Record<string, string> })
-              : {};
+          const bodyRes = await readJsonBody(request, {
+            maxBytes: 32 * 1024,
+            allowEmpty: true,
+          });
+          if (!bodyRes.ok) return bodyRes.response;
+
+          const jobIdField = readOptionalStringField(bodyRes.data, "jobId");
+          if (!jobIdField.ok) {
+            return Response.json({ error: jobIdField.error }, { status: 400 });
+          }
+          const inputsField = readOptionalStringMapField(bodyRes.data, "inputs");
+          if (!inputsField.ok) {
+            return Response.json({ error: inputsField.error }, { status: 400 });
+          }
 
           const config = await loadHubConfig(effectiveEnv);
-          const targets = body.jobId
-            ? config.jobs.filter((j) => j.id === body.jobId)
+          const targets = jobIdField.value
+            ? config.jobs.filter((j) => j.id === jobIdField.value)
             : config.jobs.filter((j) => j.enabled !== false);
 
           if (targets.length === 0) {
@@ -238,14 +369,19 @@ export default {
             env: effectiveEnv,
             jobs: targets,
             source: "http",
-            extraInputs: body.inputs,
+            extraInputs: inputsField.value,
           });
           return Response.json(res, { status: res.ok ? 200 : 502 });
         }
 
         if (request.method === "POST" && url.pathname === "/api/toggle") {
-          const body = (await request.json()) as { jobId?: string };
-          const targetId = body.jobId?.trim() || "";
+          const bodyRes = await readJsonBody(request, { maxBytes: 8 * 1024 });
+          if (!bodyRes.ok) return bodyRes.response;
+          const jobIdField = readOptionalStringField(bodyRes.data, "jobId");
+          if (!jobIdField.ok) {
+            return Response.json({ error: jobIdField.error }, { status: 400 });
+          }
+          const targetId = jobIdField.value?.trim() || "";
           const config = await loadHubConfig(effectiveEnv);
           if (!config.jobs.some((j) => j.id === targetId)) {
             return Response.json({ error: "Job not found" }, { status: 404 });
@@ -267,9 +403,13 @@ export default {
         }
 
         if (request.method === "POST" && url.pathname === "/api/jobs") {
-          const job = (await request.json()) as JobConfig;
+          const bodyRes = await readJsonBody(request, { maxBytes: 32 * 1024 });
+          if (!bodyRes.ok) return bodyRes.response;
           try {
-            const nextConfig = await upsertManagedJob(effectiveEnv, job);
+            const nextConfig = await upsertManagedJob(
+              effectiveEnv,
+              bodyRes.data as unknown as JobConfig,
+            );
             return Response.json({ ok: true, config: nextConfig });
           } catch (err) {
             return Response.json(
@@ -280,15 +420,20 @@ export default {
         }
 
         if (request.method === "POST" && url.pathname === "/api/jobs/batch") {
-          const body = (await request.json()) as { jobs?: JobConfig[] };
-          if (!Array.isArray(body.jobs) || body.jobs.length === 0) {
+          const bodyRes = await readJsonBody(request, { maxBytes: 256 * 1024 });
+          if (!bodyRes.ok) return bodyRes.response;
+          const jobs = bodyRes.data.jobs;
+          if (!Array.isArray(jobs) || jobs.length === 0) {
             return Response.json({ error: "请选择至少 1 个要纳管的仓库工作流" }, { status: 400 });
           }
           try {
-            const nextConfig = await upsertManagedJobsBatch(effectiveEnv, body.jobs);
+            const nextConfig = await upsertManagedJobsBatch(
+              effectiveEnv,
+              jobs as JobConfig[],
+            );
             return Response.json({
               ok: true,
-              importedCount: body.jobs.length,
+              importedCount: jobs.length,
               config: nextConfig,
             });
           } catch (err) {
@@ -300,24 +445,60 @@ export default {
         }
 
         if (request.method === "POST" && url.pathname === "/api/settings/telegram") {
-          const body = (await request.json()) as { botToken?: string };
+          const bodyRes = await readJsonBody(request, {
+            maxBytes: 8 * 1024,
+            headers: NO_STORE_HEADERS,
+          });
+          if (!bodyRes.ok) return bodyRes.response;
+          const botTokenField = readOptionalStringField(bodyRes.data, "botToken");
+          if (!botTokenField.ok) {
+            return Response.json(
+              { error: botTokenField.error },
+              { status: 400, headers: NO_STORE_HEADERS },
+            );
+          }
+          const confirmBotReplaceField = readOptionalBooleanField(bodyRes.data, "confirmBotReplace");
+          if (!confirmBotReplaceField.ok) {
+            return Response.json(
+              { error: confirmBotReplaceField.error },
+              { status: 400, headers: NO_STORE_HEADERS },
+            );
+          }
           const res = await bindOrRotateTelegramBot({
             rawEnv: env,
             effectiveEnv,
             workerOrigin: url.origin,
-            botToken: body.botToken || "",
+            botToken: botTokenField.value || "",
+            confirmBotReplace: confirmBotReplaceField.value,
           });
-          return Response.json(res, { status: res.ok ? 200 : 400 });
+          return Response.json(res, {
+            status: res.ok ? 200 : 400,
+            headers: NO_STORE_HEADERS,
+          });
         }
 
         if (request.method === "POST" && url.pathname === "/api/settings/pat") {
-          const body = (await request.json()) as { githubPat?: string };
+          const bodyRes = await readJsonBody(request, {
+            maxBytes: 8 * 1024,
+            headers: NO_STORE_HEADERS,
+          });
+          if (!bodyRes.ok) return bodyRes.response;
+          const githubPatField = readOptionalStringField(bodyRes.data, "githubPat");
+          if (!githubPatField.ok) {
+            return Response.json(
+              { error: githubPatField.error },
+              { status: 400, headers: NO_STORE_HEADERS },
+            );
+          }
           const res = await bindOrRotateGitHubPat({
             rawEnv: env,
             effectiveEnv,
-            githubPat: body.githubPat || "",
+            githubPat: githubPatField.value || "",
           });
-          return Response.json(res, { status: res.ok ? 200 : 400 });
+          return Response.json(res, {
+            status: res.ok ? 200 : 400,
+            headers: NO_STORE_HEADERS,
+          });
         }
 
         if (request.method === "DELETE" && url.pathname === "/api/jobs") {
@@ -330,22 +511,36 @@ export default {
         }
 
         if (request.method === "POST" && url.pathname === "/api/digest") {
-          const body =
-            request.headers.get("Content-Type")?.includes("application/json")
-              ? ((await request.json()) as { sendToTelegram?: boolean; force?: boolean })
-              : {};
+          const bodyRes = await readJsonBody(request, {
+            maxBytes: 8 * 1024,
+            allowEmpty: true,
+          });
+          if (!bodyRes.ok) return bodyRes.response;
+          const sendToTelegramField = readOptionalBooleanField(bodyRes.data, "sendToTelegram");
+          if (!sendToTelegramField.ok) {
+            return Response.json({ error: sendToTelegramField.error }, { status: 400 });
+          }
+          const forceField = readOptionalBooleanField(bodyRes.data, "force");
+          if (!forceField.ok) {
+            return Response.json({ error: forceField.error }, { status: 400 });
+          }
           const html = await generateLiveDigestHtml(
             effectiveEnv,
             Date.now(),
-            Boolean(body.force),
+            Boolean(forceField.value),
           );
-          if (body.sendToTelegram) {
+          if (sendToTelegramField.value) {
             await sendTelegramHtml(effectiveEnv, html);
           }
           return Response.json({ ok: true, html });
         }
 
         if (request.method === "POST" && url.pathname === "/api/keepalive") {
+          const bodyRes = await readJsonBody(request, {
+            maxBytes: 8 * 1024,
+            allowEmpty: true,
+          });
+          if (!bodyRes.ok) return bodyRes.response;
           const config = await loadHubConfig(effectiveEnv);
           const sweep = await runKeepAliveSweep(effectiveEnv, config);
           return Response.json({ ok: true, ...sweep });
@@ -375,7 +570,7 @@ export default {
       return;
     }
     ctx.waitUntil(
-      resolveEffectiveEnv(env)
+      resolveEffectiveEnv(env, { allowMigration: false })
         .then((effectiveEnv) => runScheduledTick(effectiveEnv, controller.scheduledTime))
         .catch((error: unknown) => {
           console.error(
