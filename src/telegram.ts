@@ -6,8 +6,9 @@ import {
   loadHubState,
   normalizeAndValidateConfig,
   saveHubState,
+  utf8ByteLength,
 } from "./config";
-import { formatLocalDateTime } from "./cron";
+import { formatLocalDateTime, parseCronExpression, validateTimeZone } from "./cron";
 import {
   isSensitiveSecretInput,
   readJsonBody,
@@ -18,16 +19,19 @@ import {
   discoverUserWorkflows,
   fetchRunLogTail,
   getLatestWorkflowRun,
+  getRunAttempt,
   verifyGitHubPat,
 } from "./github";
 import {
   buildJobFromCandidate,
+  normalizeWorkflowTargetKey,
   removeManagedJob,
-  upsertManagedJob,
-  upsertManagedJobsBatch,
+  replaceHubConfig,
+  upsertManagedJobs,
 } from "./job-store";
 import {
   generateLiveDigestHtml,
+  MAX_SUBREQUESTS_PER_INVOCATION,
   runKeepAliveSweep,
   syncActiveBatchesNow,
   triggerManualBatch,
@@ -54,6 +58,7 @@ import type {
   TelegramInlineKeyboardButton,
   TelegramInlineKeyboardMarkup,
   TelegramUpdate as BaseTelegramUpdate,
+  WizardSessionState,
 } from "./types";
 
 type TelegramUpdate = BaseTelegramUpdate & {
@@ -65,6 +70,99 @@ type TelegramUpdate = BaseTelegramUpdate & {
 };
 
 const TELEGRAM_MAX_CHUNK_CHARS = 3800;
+const TELEGRAM_MAX_CALLBACK_DATA_BYTES = 64;
+
+function isValidCallbackData(callbackData: string): boolean {
+  const bytes = utf8ByteLength(callbackData);
+  return bytes > 0 && bytes <= TELEGRAM_MAX_CALLBACK_DATA_BYTES;
+}
+
+function buildSafeCallbackButton(
+  text: string,
+  callbackData: string,
+): TelegramInlineKeyboardButton | null {
+  if (!isValidCallbackData(callbackData)) {
+    return null;
+  }
+  return { text, callback_data: callbackData };
+}
+
+function sanitizeInlineKeyboardMarkup(
+  markup: TelegramInlineKeyboardMarkup | undefined,
+): TelegramInlineKeyboardMarkup | undefined {
+  if (!markup) {
+    return undefined;
+  }
+  const rows: TelegramInlineKeyboardButton[][] = [];
+  for (const row of markup.inline_keyboard) {
+    const safeRow = row.filter(
+      (btn) => btn.callback_data === undefined || isValidCallbackData(btn.callback_data),
+    );
+    if (safeRow.length > 0) {
+      rows.push(safeRow);
+    }
+  }
+  return rows.length > 0 ? { inline_keyboard: rows } : undefined;
+}
+
+/**
+ * Clears any pending wizard input step and temporary step-scoped fields when the user
+ * navigates away via a button or slash command, while preserving `scanCandidates` and
+ * leaving independent `ai:plan:*` / `ai:done:*` confirmation keys untouched.
+ */
+async function clearWizardInputStepIfActive(
+  env: AppEnv,
+  options?: { preserveSelectedCandidate?: boolean },
+): Promise<void> {
+  const session = await loadWizardSession(env);
+  const clearCandidate = !options?.preserveSelectedCandidate;
+  const hasTemporaryState =
+    session.step !== undefined ||
+    session.expiresAtMs !== undefined ||
+    session.aiProviderPreset !== undefined ||
+    (clearCandidate && session.selectedCandidate !== undefined);
+  if (!hasTemporaryState) {
+    return;
+  }
+  const nextSession: WizardSessionState = {
+    ...session,
+    step: undefined,
+    expiresAtMs: undefined,
+    aiProviderPreset: undefined,
+    ...(clearCandidate ? { selectedCandidate: undefined } : {}),
+  };
+  await saveWizardSession(env, nextSession);
+}
+
+const TELEGRAM_MANUAL_TRIGGER_SUBREQUEST_LIMIT = MAX_SUBREQUESTS_PER_INVOCATION - 4;
+const MAX_ACK_JOB_NAMES = 8;
+const MAX_ACK_JOB_NAME_CHARS = 28;
+const MAX_ACK_UNATTEMPTED_IDS = 8;
+
+function truncateDisplayText(text: string, maxChars: number): string {
+  const trimmed = text.trim();
+  if (trimmed.length <= maxChars) return trimmed;
+  return `${trimmed.slice(0, Math.max(1, maxChars - 1))}…`;
+}
+
+function formatBoundedJobNamesHtml(targets: readonly JobConfig[]): string {
+  const shown = targets
+    .slice(0, MAX_ACK_JOB_NAMES)
+    .map((t) => escapeHtml(truncateDisplayText(t.name, MAX_ACK_JOB_NAME_CHARS)));
+  const extra = targets.length - shown.length;
+  return extra > 0 ? `${shown.join("、")} 等共 ${targets.length} 项` : shown.join("、");
+}
+
+function formatUnattemptedNoticeHtml(unattemptedIds: readonly string[]): string {
+  if (unattemptedIds.length === 0) return "";
+  const preview = unattemptedIds
+    .slice(0, MAX_ACK_UNATTEMPTED_IDS)
+    .map((id) => `<code>${escapeHtml(truncateDisplayText(id, 32))}</code>`)
+    .join("、");
+  const extra = unattemptedIds.length - Math.min(unattemptedIds.length, MAX_ACK_UNATTEMPTED_IDS);
+  const idList = extra > 0 ? `${preview} 等共 ${unattemptedIds.length} 项` : preview;
+  return `⚠️ 以下 <b>${unattemptedIds.length}</b> 个任务因超过单次请求子请求上限<b>未被触发</b>（不会自动延后执行，请手动重试）：${idList}`;
+}
 
 const AI_PROVIDER_PRESETS: Record<string, { name: string; baseUrl: string; model: string }> = {
   deepseek: {
@@ -158,6 +256,7 @@ export async function sendTelegramHtml(
   }
 
   const endpoint = `https://api.telegram.org/bot${botToken}/sendMessage`;
+  const safeReplyMarkup = sanitizeInlineKeyboardMarkup(replyMarkup);
   const chunks = splitHtmlSafely(html);
   let allOk = true;
 
@@ -170,8 +269,8 @@ export async function sendTelegramHtml(
       parse_mode: "HTML",
       disable_web_page_preview: true,
     };
-    if (isLast && replyMarkup) {
-      payload.reply_markup = replyMarkup;
+    if (isLast && safeReplyMarkup) {
+      payload.reply_markup = safeReplyMarkup;
     }
 
     const resp = await fetch(endpoint, {
@@ -187,8 +286,8 @@ export async function sendTelegramHtml(
         text: chunk.replace(/<[^>]+>/g, ""),
         disable_web_page_preview: true,
       };
-      if (isLast && replyMarkup) {
-        fallbackPayload.reply_markup = replyMarkup;
+      if (isLast && safeReplyMarkup) {
+        fallbackPayload.reply_markup = safeReplyMarkup;
       }
       const fallbackResp = await fetch(endpoint, {
         method: "POST",
@@ -258,6 +357,7 @@ async function editOrSendTelegramPanel(params: {
 }): Promise<void> {
   const botToken = params.env.TG_BOT_TOKEN;
   if (!botToken) return;
+  const safeReplyMarkup = sanitizeInlineKeyboardMarkup(params.replyMarkup);
 
   if (params.messageId && params.html.length <= TELEGRAM_MAX_CHUNK_CHARS) {
     const editResp = await fetch(
@@ -271,7 +371,7 @@ async function editOrSendTelegramPanel(params: {
           text: params.html,
           parse_mode: "HTML",
           disable_web_page_preview: true,
-          reply_markup: params.replyMarkup,
+          reply_markup: safeReplyMarkup,
         }),
       },
     );
@@ -287,7 +387,7 @@ async function editOrSendTelegramPanel(params: {
     }
   }
 
-  await sendTelegramHtml(params.env, params.html, params.chatId, params.replyMarkup);
+  await sendTelegramHtml(params.env, params.html, params.chatId, safeReplyMarkup);
 }
 
 async function answerCallbackToast(
@@ -786,12 +886,13 @@ async function renderJobLogCard(params: {
   maxLines: number;
   defaultTz: string;
 }): Promise<{ html: string; markup: TelegramInlineKeyboardMarkup }> {
+  const actionRow = [
+    buildSafeCallbackButton("🔄 刷新日志", `log:${params.job.id}`),
+    buildSafeCallbackButton("🚀 立即重跑此项", `run:${params.job.id}`),
+  ].filter((btn): btn is TelegramInlineKeyboardButton => btn !== null);
   const markup: TelegramInlineKeyboardMarkup = {
     inline_keyboard: [
-      [
-        { text: "🔄 刷新日志", callback_data: `log:${params.job.id}` },
-        { text: "🚀 立即重跑此项", callback_data: `run:${params.job.id}` },
-      ],
+      ...(actionRow.length > 0 ? [actionRow] : []),
       [
         { text: "📜 返回日志列表", callback_data: "menu:logs" },
         { text: "⬅️ 主面板", callback_data: "panel:home" },
@@ -820,6 +921,7 @@ async function renderJobLogCard(params: {
     pat: params.env.GITHUB_PAT,
     repo: params.job.repo,
     runId: latestRun.id,
+    runAttempt: getRunAttempt(latestRun),
     maxLines: params.maxLines,
     forDigest: false,
   });
@@ -953,6 +1055,21 @@ export async function processTelegramCallback(
   const config = await loadHubConfig(env);
   const defaultTz = config.timezone || env.DEFAULT_TIMEZONE || "Asia/Shanghai";
 
+  // Navigating away from any input-waiting wizard step immediately clears `session.step`
+  // and step-scoped temporary fields while preserving `scanCandidates` and `ai:plan:*`/`ai:done:*`.
+  const managesOwnWizardStep =
+    data === "wiz:set_pat" ||
+    data.startsWith("wiz:aiprov:") ||
+    data === "wiz:set_expiry" ||
+    data === "wiz:import" ||
+    data === "wiz:custom_cron" ||
+    data.startsWith("wiz:pick:") ||
+    data.startsWith("wiz:addcron:") ||
+    data === "wiz:cancel";
+  if (!managesOwnWizardStep) {
+    await clearWizardInputStepIfActive(env);
+  }
+
   if (data === "panel:home") {
     await answerCallbackToast(env, cb.id);
     const home = await renderHomeDashboardHtml(env, nowMs);
@@ -1022,6 +1139,8 @@ export async function processTelegramCallback(
     const session = await loadWizardSession(env);
     session.step = "awaiting_pat";
     session.expiresAtMs = nowMs + 10 * 60_000;
+    session.aiProviderPreset = undefined;
+    session.selectedCandidate = undefined;
     await saveWizardSession(env, session);
 
     await editOrSendTelegramPanel({
@@ -1054,6 +1173,9 @@ export async function processTelegramCallback(
   }
 
   if (data === "wiz:scan" || data.startsWith("wiz:scan:")) {
+    // Ensure any pending input step (e.g., Cancel from awaiting_custom_cron) is cleared
+    // BEFORE any early return or outbound GitHub discovery network call.
+    await clearWizardInputStepIfActive(env);
     if (!env.GITHUB_PAT) {
       await answerCallbackToast(env, cb.id, "请先完成第 1 步：绑定 GitHub PAT", true);
       return;
@@ -1068,7 +1190,7 @@ export async function processTelegramCallback(
     const managedKeys = new Set<string>();
     for (const j of config.jobs) {
       managedKeys.add(`${j.repo}#${j.workflow}`);
-      managedKeys.add(`${j.repo.toLowerCase()}#${j.workflow}`);
+      managedKeys.add(normalizeWorkflowTargetKey(j.repo, j.workflow));
     }
     const scan = await discoverUserWorkflows({
       pat: env.GITHUB_PAT,
@@ -1079,12 +1201,12 @@ export async function processTelegramCallback(
     const candidates = scan.candidates;
 
     const session = await loadWizardSession(env);
-    session.step = undefined;
-    session.selectedCandidate = undefined;
-    session.scanCandidates = candidates;
-    session.scanPage = scan.page;
-    session.scanHasMore = scan.hasMore;
-    await saveWizardSession(env, session);
+    await saveWizardSession(env, {
+      ...session,
+      scanCandidates: candidates,
+      scanPage: scan.page,
+      scanHasMore: scan.hasMore,
+    });
 
     const unmanaged = candidates.filter((c) => !c.alreadyManaged);
     const recommendedBatch = unmanaged.filter((c) => !c.likelyCi);
@@ -1156,40 +1278,81 @@ export async function processTelegramCallback(
   }
 
   if (data.startsWith("wiz:batchall:")) {
-    const cron = data.slice(13);
+    const cron = data.slice(13).trim();
+    try {
+      parseCronExpression(cron);
+    } catch {
+      await answerCallbackToast(env, cb.id, "❌ 无效的 Cron 表达式，请重新选择预设时间", true);
+      return;
+    }
+
     const session = await loadWizardSession(env);
-    const allCands = session.scanCandidates ?? [];
-    const unmanaged = allCands.filter((c) => !c.alreadyManaged);
-    const recommendedBatch = unmanaged.filter((c) => !c.likelyCi);
-    const targets = recommendedBatch.length > 0 ? recommendedBatch : unmanaged;
+    const allCands = (session.scanCandidates ?? []).filter(
+      (c) =>
+        Boolean(c) &&
+        typeof c.repo === "string" &&
+        c.repo.trim().length > 0 &&
+        typeof c.workflowFile === "string" &&
+        c.workflowFile.trim().length > 0,
+    );
+    const managedKeys = new Set(config.jobs.map((j) => normalizeWorkflowTargetKey(j.repo, j.workflow)));
+    const seenCandidateKeys = new Set<string>();
+    const dedupedUnmanaged = allCands.filter((c) => {
+      const key = normalizeWorkflowTargetKey(c.repo, c.workflowFile);
+      if (c.alreadyManaged || managedKeys.has(key) || seenCandidateKeys.has(key)) {
+        return false;
+      }
+      seenCandidateKeys.add(key);
+      return true;
+    });
+    const recommendedBatch = dedupedUnmanaged.filter((c) => !c.likelyCi);
+    const targets = recommendedBatch.length > 0 ? recommendedBatch : dedupedUnmanaged;
 
     if (targets.length === 0) {
+      await clearWizardInputStepIfActive(env);
       await answerCallbackToast(env, cb.id, "没有待批量导入的新仓库，请先点击重新扫描", true);
       return;
     }
 
     const usedIds = new Set(config.jobs.map((j) => j.id));
     const jobsToUpsert = targets.map((cand) => buildJobFromCandidate(cand, cron, usedIds));
-    const nextCfg = await upsertManagedJobsBatch(env, jobsToUpsert);
+    let upsertRes: Awaited<ReturnType<typeof upsertManagedJobs>>;
+    try {
+      upsertRes = await upsertManagedJobs(env, jobsToUpsert);
+    } catch (err) {
+      await answerCallbackToast(
+        env,
+        cb.id,
+        `❌ 批量纳管失败：${err instanceof Error ? err.message : String(err)}`,
+        true,
+      );
+      return;
+    }
+    const nextCfg = upsertRes.config;
 
-    // Mark imported in session cache
-    const importedKeys = new Set(targets.map((c) => `${c.repo}#${c.workflowFile}`));
-    session.scanCandidates = allCands.map((c) =>
-      importedKeys.has(`${c.repo}#${c.workflowFile}`) ? { ...c, alreadyManaged: true } : c,
-    );
-    await saveWizardSession(env, session);
+    const importedKeys = new Set(targets.map((c) => normalizeWorkflowTargetKey(c.repo, c.workflowFile)));
+    const currentSession = await loadWizardSession(env);
+    let scanChanged = false;
+    const scanCandidates = currentSession.scanCandidates?.map((c) => {
+      if (!c || c.alreadyManaged || typeof c.repo !== "string" || typeof c.workflowFile !== "string" ||
+          !importedKeys.has(normalizeWorkflowTargetKey(c.repo, c.workflowFile))) return c;
+      scanChanged = true;
+      return { ...c, alreadyManaged: true };
+    });
+    if (scanChanged) await saveWizardSession(env, { ...currentSession, scanCandidates });
 
-    await answerCallbackToast(env, cb.id, `🎉 已一键纳管 ${jobsToUpsert.length} 个仓库！`);
+    await answerCallbackToast(env, cb.id, `🎉 已一键纳管 ${upsertRes.results.length} 个仓库！`);
     await editOrSendTelegramPanel({
       env,
       chatId,
       messageId,
       html: [
-        `🎉 <b>批量纳管完成！一次导入 ${jobsToUpsert.length} 个工作流</b>`,
+        `🎉 <b>批量纳管完成！一次导入 ${upsertRes.results.length} 个工作流</b>`,
         `⏱ 统一调度时间：<code>${escapeHtml(cron)}</code> (${escapeHtml(defaultTz)})`,
         "",
-        ...jobsToUpsert.map(
-          (j) => `• ✅ <b>${escapeHtml(j.name)}</b> (<code>${escapeHtml(j.repo)}</code>)`,
+        ...upsertRes.results.map(
+          ({ job }) =>
+            `• ✅ <b>${escapeHtml(job.name)}</b> (<code>${escapeHtml(job.id)}</code> · <code>${escapeHtml(job.repo)}</code>)`,
         ),
         "",
         `📦 当前共托管 <b>${nextCfg.jobs.length}</b> 个任务，到点自动准时发车并合并推送早报！`,
@@ -1209,11 +1372,15 @@ export async function processTelegramCallback(
   if (data.startsWith("wiz:pick:")) {
     const idx = Number(data.slice(9));
     const session = await loadWizardSession(env);
-    const cand = session.scanCandidates?.[idx];
+    const cand = Number.isInteger(idx) && idx >= 0 ? session.scanCandidates?.[idx] : undefined;
     if (!cand) {
+      await clearWizardInputStepIfActive(env);
       await answerCallbackToast(env, cb.id, "扫描缓存已过期，请点击重新扫描", true);
       return;
     }
+    session.step = undefined;
+    session.expiresAtMs = undefined;
+    session.aiProviderPreset = undefined;
     session.selectedCandidate = cand;
     await saveWizardSession(env, session);
     await answerCallbackToast(env, cb.id);
@@ -1254,6 +1421,7 @@ export async function processTelegramCallback(
     const session = await loadWizardSession(env);
     session.step = "awaiting_custom_cron";
     session.expiresAtMs = nowMs + 10 * 60_000;
+    session.aiProviderPreset = undefined;
     await saveWizardSession(env, session);
     await answerCallbackToast(env, cb.id);
     await editOrSendTelegramPanel({
@@ -1269,16 +1437,24 @@ export async function processTelegramCallback(
   }
 
   if (data.startsWith("wiz:addcron:")) {
-    const cron = data.slice(12);
+    const cron = data.slice(12).trim();
+    try {
+      parseCronExpression(cron);
+    } catch {
+      await answerCallbackToast(env, cb.id, "❌ 无效的 Cron 表达式，请重新选择", true);
+      return;
+    }
+
     const session = await loadWizardSession(env);
     const cand = session.selectedCandidate;
     if (!cand) {
+      await clearWizardInputStepIfActive(env);
       await answerCallbackToast(env, cb.id, "请重新选择仓库", true);
       return;
     }
 
     const repoBase = cand.repo.split("/")[1] || "job";
-    const id =
+    const candidateId =
       repoBase
         .toLowerCase()
         .replace(/-(?:daily-)?checkin$/i, "")
@@ -1287,29 +1463,59 @@ export async function processTelegramCallback(
         .slice(0, 20) || "job";
 
     const displayName =
-      cand.workflowName && !cand.workflowName.endsWith(".yml")
+      cand.workflowName && !cand.workflowName.endsWith(".yml") && !cand.workflowName.endsWith(".yaml")
         ? cand.workflowName
         : repoBase;
 
-    await upsertManagedJob(env, {
-      id,
-      name: displayName,
-      repo: cand.repo,
-      workflow: cand.workflowFile,
-      ref: cand.defaultBranch || "main",
-      cron,
-      keepAlive: true,
-      maxRetries: 1,
-    });
+    let upsertRes: Awaited<ReturnType<typeof upsertManagedJobs>>;
+    try {
+      upsertRes = await upsertManagedJobs(env, [
+        {
+          id: candidateId,
+          name: displayName,
+          repo: cand.repo,
+          workflow: cand.workflowFile,
+          ref: cand.defaultBranch || "main",
+          cron,
+          keepAlive: true,
+          maxRetries: 1,
+        },
+      ]);
+    } catch (err) {
+      await answerCallbackToast(
+        env,
+        cb.id,
+        `❌ 纳管失败：${err instanceof Error ? err.message : String(err)}`,
+        true,
+      );
+      return;
+    }
 
-    await answerCallbackToast(env, cb.id, `✅ 已成功纳管 ${displayName}！`);
+    const finalId = upsertRes.finalId ?? candidateId;
+    const persistedName = upsertRes.results[0]?.job.name ?? displayName;
+    const targetKey = normalizeWorkflowTargetKey(cand.repo, cand.workflowFile);
+    session.step = undefined;
+    session.expiresAtMs = undefined;
+    session.aiProviderPreset = undefined;
+    session.selectedCandidate = undefined;
+    if (session.scanCandidates) {
+      session.scanCandidates = session.scanCandidates.map((c) =>
+        normalizeWorkflowTargetKey(c.repo, c.workflowFile) === targetKey
+          ? { ...c, alreadyManaged: true }
+          : c,
+      );
+    }
+    await saveWizardSession(env, session);
+
+    const runNowBtn = buildSafeCallbackButton("⚡ 立即试跑一次", `run:${finalId}`);
+    await answerCallbackToast(env, cb.id, `✅ 已成功纳管 ${persistedName}！`);
     await editOrSendTelegramPanel({
       env,
       chatId,
       messageId,
       html: [
         `🎉 <b>纳管成功！</b>`,
-        `• 名称：<b>${escapeHtml(displayName)}</b> (<code>${escapeHtml(id)}</code>)`,
+        `• 名称：<b>${escapeHtml(persistedName)}</b> (<code>${escapeHtml(finalId)}</code>)`,
         `• 仓库：<code>${escapeHtml(cand.repo)}</code>`,
         `• 定时：<code>${escapeHtml(cron)}</code> (${escapeHtml(defaultTz)})`,
         "",
@@ -1318,7 +1524,7 @@ export async function processTelegramCallback(
       replyMarkup: {
         inline_keyboard: [
           [
-            { text: "⚡ 立即试跑一次", callback_data: `run:${id}` },
+            ...(runNowBtn ? [runNowBtn] : []),
             { text: "➕ 继续添加其他仓库", callback_data: "wiz:scan" },
           ],
           [{ text: "🎛️ 打开控制中心", callback_data: "panel:home" }],
@@ -1371,6 +1577,7 @@ export async function processTelegramCallback(
     session.step = "awaiting_ai_key";
     session.aiProviderPreset = preset;
     session.expiresAtMs = nowMs + 10 * 60_000;
+    session.selectedCandidate = undefined;
     await saveWizardSession(env, session);
     await answerCallbackToast(env, cb.id);
 
@@ -1417,16 +1624,29 @@ export async function processTelegramCallback(
   }
 
   if (data.startsWith("wiz:settz:")) {
-    const nextTz = data.slice(10);
+    const nextTz = data.slice(10).trim();
+    if (!nextTz) {
+      await answerCallbackToast(env, cb.id, "❌ 无效的时区", true);
+      return;
+    }
+    let updatedCfg: HubConfig;
+    try {
+      validateTimeZone(nextTz);
+      updatedCfg = normalizeAndValidateConfig(
+        { ...config, timezone: nextTz },
+        nextTz,
+        false,
+      );
+    } catch {
+      await answerCallbackToast(env, cb.id, `❌ 无效的 IANA 时区：${nextTz}`, true);
+      return;
+    }
+
+    await clearWizardInputStepIfActive(env);
     const dyn = await loadDynamicSettingsRaw(env);
     const nextDyn = await applyPendingLegacyMigration(env, dyn);
     nextDyn.defaultTimezone = nextTz;
     await saveDynamicSettings(env, nextDyn);
-
-    const updatedCfg = normalizeAndValidateConfig(
-      { ...config, timezone: nextTz },
-      nextTz,
-    );
     await env.STATE_KV.put(DYNAMIC_JOBS_KV_KEY, JSON.stringify(updatedCfg, null, 2));
 
     await answerCallbackToast(env, cb.id, `🌍 默认时区已切换为 ${nextTz}`);
@@ -1445,6 +1665,8 @@ export async function processTelegramCallback(
     const session = await loadWizardSession(env);
     session.step = "awaiting_expiry";
     session.expiresAtMs = nowMs + 10 * 60_000;
+    session.aiProviderPreset = undefined;
+    session.selectedCandidate = undefined;
     await saveWizardSession(env, session);
     await answerCallbackToast(env, cb.id);
     await editOrSendTelegramPanel({
@@ -1482,6 +1704,8 @@ export async function processTelegramCallback(
     const session = await loadWizardSession(env);
     session.step = "awaiting_import_json";
     session.expiresAtMs = nowMs + 10 * 60_000;
+    session.aiProviderPreset = undefined;
+    session.selectedCandidate = undefined;
     await saveWizardSession(env, session);
     await answerCallbackToast(env, cb.id);
     await editOrSendTelegramPanel({
@@ -1499,6 +1723,8 @@ export async function processTelegramCallback(
   if (data === "wiz:cancel") {
     const session = await loadWizardSession(env);
     session.step = undefined;
+    session.expiresAtMs = undefined;
+    session.aiProviderPreset = undefined;
     session.selectedCandidate = undefined;
     await saveWizardSession(env, session);
     await answerCallbackToast(env, cb.id, "已取消");
@@ -1641,18 +1867,23 @@ export async function processTelegramCallback(
   if (data === "menu:logs") {
     await answerCallbackToast(env, cb.id);
     const state = await loadHubState(env);
-    const buttons: TelegramInlineKeyboardButton[] = config.jobs.map((j) => {
+    const buttons: TelegramInlineKeyboardButton[] = [];
+    let skippedLongIds = 0;
+    for (const j of config.jobs) {
       const ok = state.latestRuns[j.id]?.conclusion === "success";
-      return {
-        text: `${ok ? "📜" : "🔎"} ${j.name}`,
-        callback_data: `log:${j.id}`,
-      };
-    });
+      const btn = buildSafeCallbackButton(`${ok ? "📜" : "🔎"} ${j.name}`, `log:${j.id}`);
+      if (btn) buttons.push(btn);
+      else skippedLongIds += 1;
+    }
+    const longIdNote =
+      skippedLongIds > 0
+        ? `\n\nℹ️ 另有 ${skippedLongIds} 个历史长 ID 任务无法生成快捷按钮，请使用 <code>/logs &lt;任务ID&gt;</code> 或网页控制台查看。`
+        : "";
     await editOrSendTelegramPanel({
       env,
       chatId,
       messageId,
-      html: `📜 <b>选择要查看末尾日志的任务</b>\n点击任意任务即可直接提取干净运行输出（免打开 GitHub 网页）：`,
+      html: `📜 <b>选择要查看末尾日志的任务</b>\n点击任意任务即可直接提取干净运行输出（免打开 GitHub 网页）：${longIdNote}`,
       replyMarkup: {
         inline_keyboard: [
           ...chunkButtons(buttons, 2),
@@ -1684,18 +1915,23 @@ export async function processTelegramCallback(
 
   if (data === "menu:run") {
     await answerCallbackToast(env, cb.id);
-    const buttons: TelegramInlineKeyboardButton[] = config.jobs
-      .filter((j) => j.enabled !== false)
-      .map((j) => ({
-        text: `⚡ ${j.name}`,
-        callback_data: `run:${j.id}`,
-      }));
+    const buttons: TelegramInlineKeyboardButton[] = [];
+    let skippedLongIds = 0;
+    for (const j of config.jobs.filter((job) => job.enabled !== false)) {
+      const btn = buildSafeCallbackButton(`⚡ ${j.name}`, `run:${j.id}`);
+      if (btn) buttons.push(btn);
+      else skippedLongIds += 1;
+    }
+    const longIdNote =
+      skippedLongIds > 0
+        ? `\n\nℹ️ 另有 ${skippedLongIds} 个历史长 ID 任务无法生成快捷按钮，请使用 <code>/run &lt;任务ID&gt;</code> 或网页控制台触发。`
+        : "";
 
     await editOrSendTelegramPanel({
       env,
       chatId,
       messageId,
-      html: `⚡ <b>手动触发任务（workflow_dispatch）</b>\n点击单个任务立即发车，或点击底部一键全跑：`,
+      html: `⚡ <b>手动触发任务（workflow_dispatch）</b>\n点击单个任务立即发车，或点击底部一键全跑：${longIdNote}`,
       replyMarkup: {
         inline_keyboard: [
           ...chunkButtons(buttons, 2),
@@ -1744,6 +1980,7 @@ export async function processTelegramCallback(
       jobs: targets,
       source: "telegram",
       nowMs,
+      subrequestLimit: TELEGRAM_MANUAL_TRIGGER_SUBREQUEST_LIMIT,
     });
 
     if (!res.ok) {
@@ -1751,19 +1988,59 @@ export async function processTelegramCallback(
       return;
     }
 
-    const okCount = res.batch.items.filter((i) => i.status === "dispatched").length;
-    const names = targets.map((t) => escapeHtml(t.name)).join("、");
-    await answerCallbackToast(env, cb.id, `🚀 已触发 ${okCount}/${targets.length} 个任务！`);
+    const okCount = res.accepted;
+    const indeterminateCount = res.indeterminate;
+    const failCount = res.failed;
+    const unattemptedCount = res.unattempted;
+    const names = formatBoundedJobNamesHtml(targets);
+    const skippedNotice = res.skippedJobIds.length > 0
+      ? `⚠️ 以下任务因配置变更已跳过：${res.skippedJobIds.slice(0, 5)
+          .map((id) => `<code>${escapeHtml(id.slice(0, 60))}</code>`).join("、")}${res.skipped > 5 ? " 等" : ""}`
+      : "";
+    const unattemptedNotice = formatUnattemptedNoticeHtml(res.unattemptedJobIds);
+    const breakdown: string[] = [];
+    if (indeterminateCount > 0) breakdown.push(`待确认 ${indeterminateCount} 个`);
+    if (failCount > 0) breakdown.push(`失败 ${failCount} 个`);
+    if (res.skipped > 0) breakdown.push(`配置变更跳过 ${res.skipped} 个`);
+    if (unattemptedCount > 0) breakdown.push(`未尝试 ${unattemptedCount} 个`);
+    const detailSuffix = breakdown.length > 0 ? `（${breakdown.join("，")}）` : "";
+
+    const allFailed = okCount === 0 && indeterminateCount === 0 && failCount > 0;
+    const onlyIndeterminate = okCount === 0 && indeterminateCount > 0;
+
+    await answerCallbackToast(
+      env,
+      cb.id,
+      allFailed
+        ? `❌ 触发失败：${failCount}/${targets.length} 个任务下发失败`
+        : onlyIndeterminate
+          ? `⏳ 待确认 ${indeterminateCount}/${targets.length} 个任务${detailSuffix}`
+          : `🚀 已触发 ${okCount}/${targets.length} 个任务${detailSuffix}`,
+      allFailed,
+    );
+
+    const headline = allFailed
+      ? `❌ <b>触发失败：${failCount}/${targets.length} 个任务未能下发</b>${detailSuffix}`
+      : onlyIndeterminate
+        ? `⏳ <b>触发状态待确认（已确认 0/${targets.length}）</b>${detailSuffix}`
+        : `🚀 <b>已成功下发 ${okCount}/${targets.length} 个任务</b>${detailSuffix}`;
+    const footer =
+      okCount > 0 || indeterminateCount > 0
+        ? `⏳ 已下发任务将在 GitHub 云端执行，你可以稍等片刻点击「🔄 刷新同步」立即拉取结果，或等待定时心跳自动发战报。`
+        : allFailed
+          ? `⚠️ 本次未能受理任何任务，请检查 GitHub PAT 权限或仓库工作流配置后重试。`
+          : "";
 
     await editOrSendTelegramPanel({
       env,
       chatId,
       messageId,
       html: [
-        `🚀 <b>已成功下发 ${okCount}/${targets.length} 个任务</b>`,
+        headline,
         `📦 任务：${names}`,
-        "",
-        `⏳ 任务已在 GitHub 云端排队执行，你可以稍等片刻点击「🔄 刷新同步」立即拉取结果，或等待定时心跳自动发战报。`,
+        ...(skippedNotice ? [skippedNotice] : []),
+        ...(unattemptedNotice ? [unattemptedNotice] : []),
+        ...(footer ? ["", footer] : []),
       ].join("\n"),
       replyMarkup: {
         inline_keyboard: [
@@ -1799,19 +2076,27 @@ export async function processTelegramCallback(
     }
 
     await answerCallbackToast(env, cb.id, toastMsg);
-    const buttons: TelegramInlineKeyboardButton[] = config.jobs.map((j) => {
+    const buttons: TelegramInlineKeyboardButton[] = [];
+    let skippedLongIds = 0;
+    for (const j of config.jobs) {
       const paused = pausedSet.has(j.id);
-      return {
-        text: `${paused ? "⏸️ 已暂停" : "🟢 启用中"} · ${j.name}`,
-        callback_data: `tog:${j.id}`,
-      };
-    });
+      const btn = buildSafeCallbackButton(
+        `${paused ? "⏸️ 已暂停" : "🟢 启用中"} · ${j.name}`,
+        `tog:${j.id}`,
+      );
+      if (btn) buttons.push(btn);
+      else skippedLongIds += 1;
+    }
+    const longIdNote =
+      skippedLongIds > 0
+        ? `\n\nℹ️ 另有 ${skippedLongIds} 个历史长 ID 任务无法生成快捷按钮，请使用 <code>/pause &lt;任务ID&gt;</code> / <code>/resume &lt;任务ID&gt;</code> 或网页控制台操作。`
+        : "";
 
     await editOrSendTelegramPanel({
       env,
       chatId,
       messageId,
-      html: `⏸️ <b>定时调度开关管理</b>\n点击任意任务即可在「🟢 启用中」与「⏸️ 已暂停」之间实时切换（秒级写入 KV，无需重部署）：`,
+      html: `⏸️ <b>定时调度开关管理</b>\n点击任意任务即可在「🟢 启用中」与「⏸️ 已暂停」之间实时切换（秒级写入 KV，无需重部署）：${longIdNote}`,
       replyMarkup: {
         inline_keyboard: [
           ...chunkButtons(buttons, 2),
@@ -1943,6 +2228,9 @@ async function handleConversationalInput(params: {
     await deleteBootstrapSetupTokenBestEffort(env);
 
     session.step = undefined;
+    session.expiresAtMs = undefined;
+    session.aiProviderPreset = undefined;
+    session.selectedCandidate = undefined;
     await saveWizardSession(env, session);
 
     await sendTelegramHtml(
@@ -2003,6 +2291,9 @@ async function handleConversationalInput(params: {
     await saveDynamicSettings(env, nextDyn);
 
     session.step = undefined;
+    session.expiresAtMs = undefined;
+    session.aiProviderPreset = undefined;
+    session.selectedCandidate = undefined;
     await saveWizardSession(env, session);
 
     await sendTelegramHtml(
@@ -2047,6 +2338,9 @@ async function handleConversationalInput(params: {
     }
     await saveDynamicSettings(env, nextDyn);
     session.step = undefined;
+    session.expiresAtMs = undefined;
+    session.aiProviderPreset = undefined;
+    session.selectedCandidate = undefined;
     await saveWizardSession(env, session);
 
     await sendTelegramHtml(
@@ -2062,12 +2356,11 @@ async function handleConversationalInput(params: {
   if (session.step === "awaiting_import_json") {
     try {
       const parsed = JSON.parse(text.trim()) as HubConfig;
-      const validated = normalizeAndValidateConfig(
-        parsed,
-        env.DEFAULT_TIMEZONE || "Asia/Shanghai",
-      );
-      await env.STATE_KV.put(DYNAMIC_JOBS_KV_KEY, JSON.stringify(validated, null, 2));
+      const validated = await replaceHubConfig(env, parsed);
       session.step = undefined;
+      session.expiresAtMs = undefined;
+      session.aiProviderPreset = undefined;
+      session.selectedCandidate = undefined;
       await saveWizardSession(env, session);
 
       await sendTelegramHtml(
@@ -2088,7 +2381,15 @@ async function handleConversationalInput(params: {
   }
 
   // 5. Wizard Step: Custom Cron for Scanned Repo
-  if (session.step === "awaiting_custom_cron" && session.selectedCandidate) {
+  if (session.step === "awaiting_custom_cron" && !session.selectedCandidate) {
+    await saveWizardSession(env, {
+      ...session,
+      step: undefined,
+      expiresAtMs: undefined,
+      aiProviderPreset: undefined,
+      selectedCandidate: undefined,
+    });
+  } else if (session.step === "awaiting_custom_cron" && session.selectedCandidate) {
     const cron = parseNaturalTimeToCron(text);
     if (!cron) {
       await sendTelegramHtml(env, `⚠️ 未能识别有效定时，请回复 5 段标准 Cron（如 <code>45 8 * * *</code>）或中文时间（如 <code>每天早上8点45</code>）：`, chatId, { inline_keyboard: [[{ text: "❌ 取消", callback_data: "wiz:cancel" }]] });
@@ -2111,7 +2412,13 @@ async function handleConversationalInput(params: {
       return;
     }
     try {
-      await saveWizardSession(env, { ...session, step: undefined, selectedCandidate: undefined });
+      await saveWizardSession(env, {
+        ...session,
+        step: undefined,
+        expiresAtMs: undefined,
+        aiProviderPreset: undefined,
+        selectedCandidate: undefined,
+      });
     } catch {
       await sendTelegramHtml(env, "❌ 暂时无法保存向导进度，请重新发送定时以重试。", chatId);
       return;
@@ -2149,6 +2456,9 @@ export async function processTelegramCommand(
     );
     return;
   }
+
+  // Navigating away via any slash command clears an active wizard input step immediately.
+  await clearWizardInputStepIfActive(env);
 
   const parts = commandText.trim().split(/\s+/);
   const rawCmd = (parts[0] ?? "").toLowerCase();
@@ -2286,18 +2596,21 @@ export async function processTelegramCommand(
     ];
     const cron = cronParts.length >= 5 ? cronParts.slice(0, 5).join(" ") : "30 8 * * *";
     try {
-      await upsertManagedJob(env, {
-        id,
-        name,
-        repo,
-        workflow,
-        cron,
-        keepAlive: true,
-        maxRetries: 1,
-      });
+      const upsertRes = await upsertManagedJobs(env, [
+        {
+          id,
+          name,
+          repo,
+          workflow,
+          cron,
+          keepAlive: true,
+          maxRetries: 1,
+        },
+      ]);
+      const finalId = upsertRes.finalId ?? id;
       await sendTelegramHtml(
         env,
-        `✅ 已成功纳管任务 <b>${escapeHtml(name)}</b> (<code>${escapeHtml(id)}</code>)\n仓库：<code>${escapeHtml(repo)}</code> · 定时：<code>${escapeHtml(cron)}</code>`,
+        `✅ 已成功纳管任务 <b>${escapeHtml(name)}</b> (<code>${escapeHtml(finalId)}</code>)\n仓库：<code>${escapeHtml(repo)}</code> · 定时：<code>${escapeHtml(cron)}</code>`,
         chatId,
         { inline_keyboard: [[{ text: "🎛️ 查看最新面板", callback_data: "panel:home" }]] },
       );
@@ -2395,6 +2708,7 @@ export async function processTelegramCommand(
       extraInputs: Object.keys(extraInputs).length > 0 ? extraInputs : undefined,
       source: "telegram",
       nowMs,
+      subrequestLimit: TELEGRAM_MANUAL_TRIGGER_SUBREQUEST_LIMIT,
     });
 
     if (!result.ok) {
@@ -2406,11 +2720,46 @@ export async function processTelegramCommand(
       return;
     }
 
-    const succeededCount = result.batch.items.filter((i) => i.status === "dispatched").length;
-    const names = targets.map((t) => escapeHtml(t.name)).join("、");
+    const succeededCount = result.accepted;
+    const indeterminateCount = result.indeterminate;
+    const failCount = result.failed;
+    const unattemptedCount = result.unattempted;
+    const names = formatBoundedJobNamesHtml(targets);
+    const skippedNotice = result.skippedJobIds.length > 0
+      ? `⚠️ 以下任务因配置变更已跳过：${result.skippedJobIds.slice(0, 5)
+          .map((id) => `<code>${escapeHtml(id.slice(0, 60))}</code>`).join("、")}${result.skipped > 5 ? " 等" : ""}`
+      : "";
+    const unattemptedNotice = formatUnattemptedNoticeHtml(result.unattemptedJobIds);
+    const breakdown: string[] = [];
+    if (indeterminateCount > 0) breakdown.push(`待确认 ${indeterminateCount} 个`);
+    if (failCount > 0) breakdown.push(`失败 ${failCount} 个`);
+    if (result.skipped > 0) breakdown.push(`配置变更跳过 ${result.skipped} 个`);
+    if (unattemptedCount > 0) breakdown.push(`未尝试 ${unattemptedCount} 个`);
+    const detailSuffix = breakdown.length > 0 ? `（${breakdown.join("，")}）` : "";
+
+    const lines: string[] = [];
+    if (succeededCount === 0 && indeterminateCount === 0 && failCount > 0) {
+      lines.push(`❌ 触发失败：已触发 <b>0/${targets.length}</b> 个任务${detailSuffix}（${names}）。`);
+    } else if (succeededCount === 0 && indeterminateCount > 0) {
+      lines.push(`⏳ 已发送触发请求，已确认受理 <b>0/${targets.length}</b> 个任务${detailSuffix}（${names}）。`);
+      lines.push(`待确认任务将在后台核对状态并自动推送汇总战报！`);
+    } else {
+      lines.push(`🚀 已触发 <b>${succeededCount}/${targets.length}</b> 个任务${detailSuffix}（${names}）。`);
+      if (succeededCount > 0) {
+        lines.push(
+          result.skipped > 0 || unattemptedCount > 0 || failCount > 0
+            ? `已下发任务执行完毕后将自动推送汇总战报！`
+            : `全部执行完毕后将自动推送汇总战报！`,
+        );
+      }
+    }
+    if (skippedNotice) lines.push(skippedNotice);
+    if (unattemptedNotice) {
+      lines.push(unattemptedNotice);
+    }
     await sendTelegramHtml(
       env,
-      `🚀 已触发 <b>${succeededCount}/${targets.length}</b> 个任务（${names}）。\n全部执行完毕后将自动推送汇总战报！`,
+      lines.join("\n"),
       chatId,
       {
         inline_keyboard: [

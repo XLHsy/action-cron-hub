@@ -2197,6 +2197,13 @@ describe("PR #2: Review hardening regressions (P1-1..P1-5 & P2-1..P2-7)", () => 
     async ({ status, unnumbered, expires }) => {
       const kv = new MemoryKV();
       const env = createEnv(kv);
+      await kv.put(
+        DYNAMIC_JOBS_KV_KEY,
+        JSON.stringify({
+          timezone: "Asia/Shanghai",
+          jobs: [{ id: "retry", name: "Retry", repo: "demo/retry", workflow: "daily.yml", ref: "main", cron: "0 8 * * *" }],
+        }),
+      );
       const startedAt = "2026-12-03T01:00:00.000Z";
       const finishedAt = "2026-12-03T01:01:00.000Z";
       const rerunAtMs = Date.parse("2026-12-03T01:01:05.000Z");

@@ -2,9 +2,9 @@ import { AiPlanConflictError, AiPlanValidationError, applyAiConfigPlan, planConf
 import { CATALOG_CATEGORIES, RECOMMENDED_ACTIONS } from "./catalog";
 import { loadHubConfig, loadHubState, saveHubState } from "./config";
 import { readJsonBody, verifySecretToken } from "./crypto";
-import { discoverUserWorkflows, fetchRunLogTail, getLatestWorkflowRun } from "./github";
+import { discoverUserWorkflows, fetchRunLogTail, getLatestWorkflowRun, getRunAttempt } from "./github";
 import { handleGuideBotWebhook } from "./guide-bot";
-import { removeManagedJob, upsertManagedJob, upsertManagedJobsBatch } from "./job-store";
+import { removeManagedJob, upsertManagedJobs } from "./job-store";
 import {
   generateLiveDigestHtml,
   runKeepAliveSweep,
@@ -23,7 +23,7 @@ import {
   resolveEffectiveEnv,
 } from "./settings";
 import { handleTelegramWebhook, sendTelegramHtml } from "./telegram";
-import type { AiConfigPlan, AppEnv, JobConfig } from "./types";
+import type { AiConfigPlan, AppEnv, JobConfigInput } from "./types";
 import { renderWebAppHtml } from "./ui";
 import { APP_VERSION } from "./version";
 
@@ -327,6 +327,7 @@ export default {
             pat: effectiveEnv.GITHUB_PAT,
             repo: job.repo,
             runId: run.id,
+            runAttempt: getRunAttempt(run),
             maxLines: lines,
             forDigest: false,
           });
@@ -405,12 +406,17 @@ export default {
         if (request.method === "POST" && url.pathname === "/api/jobs") {
           const bodyRes = await readJsonBody(request, { maxBytes: 32 * 1024 });
           if (!bodyRes.ok) return bodyRes.response;
+          const targetIdField = readOptionalStringField(bodyRes.data, "targetId");
+          if (!targetIdField.ok) {
+            return Response.json({ error: targetIdField.error }, { status: 400 });
+          }
           try {
-            const nextConfig = await upsertManagedJob(
+            const result = await upsertManagedJobs(
               effectiveEnv,
-              bodyRes.data as unknown as JobConfig,
+              [bodyRes.data as unknown as JobConfigInput],
+              targetIdField.value ? { targetId: targetIdField.value } : undefined,
             );
-            return Response.json({ ok: true, config: nextConfig });
+            return Response.json({ ok: true, jobId: result.finalId, config: result.config });
           } catch (err) {
             return Response.json(
               { error: err instanceof Error ? err.message : String(err) },
@@ -427,14 +433,16 @@ export default {
             return Response.json({ error: "请选择至少 1 个要纳管的仓库工作流" }, { status: 400 });
           }
           try {
-            const nextConfig = await upsertManagedJobsBatch(
+            const result = await upsertManagedJobs(
               effectiveEnv,
-              jobs as JobConfig[],
+              jobs as JobConfigInput[],
             );
             return Response.json({
               ok: true,
-              importedCount: jobs.length,
-              config: nextConfig,
+              importedCount: result.writtenCount,
+              writtenCount: result.writtenCount,
+              assignedIds: result.assignedIds,
+              config: result.config,
             });
           } catch (err) {
             return Response.json(

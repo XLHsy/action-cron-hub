@@ -3099,7 +3099,7 @@ describe("Scheduler recovery and attribution with constrained budgets", () => {
       const env = createEnv(kv);
       const job = makeJob("concurrent-attempt", { keepAlive: false });
       const unrelated = makeJob("unrelated-delivery", { keepAlive: false });
-      await kv.put(DYNAMIC_JOBS_KV_KEY, JSON.stringify({ jobs: [job] }));
+      await kv.put(DYNAMIC_JOBS_KV_KEY, JSON.stringify({ jobs: [job, unrelated] }));
       vi.spyOn(Date, "now").mockReturnValue(t0);
       const runId = 753;
       const pending = {

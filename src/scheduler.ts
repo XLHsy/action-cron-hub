@@ -1,8 +1,24 @@
-import { loadHubConfig, loadHubState, saveHubState } from "./config";
+import {
+  CRON_DISPATCH_JOURNAL_KEY as CRON_DISPATCH_INTENT_KEY,
+  CRON_JOURNAL_DONE_PREFIX,
+  CRON_RECEIPT_PREFIX,
+  cronIntentKeys,
+  cronItemIntentKey,
+  DYNAMIC_JOBS_KV_KEY,
+  isSameJobTarget,
+  jobTargetTupleKey,
+  KEEPALIVE_META_KV_KEY,
+  loadHubConfig,
+  loadHubState,
+  MAX_SAFE_SUBREQUESTS_PER_INVOCATION,
+  normalizeJobGeneration,
+  normalizeJobRef,
+  RUN_CLAIM_PREFIX,
+  saveHubState,
+} from "./config";
 import { didCronFireInWindow, formatLocalDateTime } from "./cron";
 import {
   DISPATCH_CLOCK_SKEW_MS,
-  dispatchWorkflow,
   dispatchWorkflowDetailed,
   fetchRunLogTailDetailed,
   findMatchingWorkflowRun,
@@ -13,6 +29,7 @@ import {
   parseRunAttempt,
   rerunFailedJobsDetailed,
 } from "./github";
+import { drainPendingJobCleanup } from "./job-store";
 import { createRegexStepBudget, type RegexStepBudget } from "./safe-regex";
 import {
   escapeHtml,
@@ -23,6 +40,9 @@ import {
 import type {
   ActiveBatch,
   AppEnv,
+  CronDispatchItemIntent,
+  CronDispatchJournal,
+  DeferredCronDispatch,
   GitHubRunConclusion,
   GitHubWorkflowRun,
   HubConfig,
@@ -42,13 +62,9 @@ const MISSING_PAT_ALERT_INTERVAL_MS = 24 * 3600_000;
 const DEFERRED_DISPATCH_MAX_AGE_MS = 24 * 3600_000;
 const MAX_DEFERRED_DISPATCHES = 500;
 const FRESH_KEEPALIVE_DEFER_THRESHOLD = 2;
-const KEEPALIVE_META_KV_KEY = "hub:keepalive";
-const CRON_DISPATCH_INTENT_KEY = "hub:cron-dispatch-intent";
-const CRON_DISPATCH_JOURNAL_KEY = "hub:cron_dispatch_journal";
+const CRON_DISPATCH_CHECKPOINT_KEY = "hub:cron_dispatch_journal";
 const KEEPALIVE_RESCUE_JOURNAL_KEY = "hub:keepalive-rescue-intent";
 const MAX_KEEPALIVE_RESCUE_ATTEMPTS = 3;
-const CRON_RECEIPT_PREFIX = "\0cron:";
-const RUN_CLAIM_PREFIX = "\0run:";
 const RUN_OBSERVATION_PREFIX = "\0obs:";
 const RUN_CLAIM_MAX_AGE_MS = 24 * 3600_000;
 const MAX_RECENT_RUN_CLAIMS = 1024;
@@ -59,8 +75,6 @@ const LOG_STREAM_CAPPED_SUMMARY_NOTICE = "⚠️ 日志超限截断（非完整�
  * Cloudflare Workers Free plan's 50-subrequest limit).
  */
 export const MAX_SUBREQUESTS_PER_INVOCATION = 40;
-/** Hard upper clamp for any caller-supplied `subrequestLimit` override (strictly below 50). */
-const MAX_SAFE_SUBREQUESTS_PER_INVOCATION = 48;
 /** Max unique workflows inspected in a single keepalive batch (<= 15 * 2 = 30 fetches). */
 export const KEEPALIVE_BATCH_SIZE = 15;
 /** Worst-case external `fetch` count inside `fetchRunLogTailDetailed` (jobs + redirect + blob, all manual-redirect). */
@@ -122,17 +136,6 @@ interface KeepAliveNoticeOutboxItem {
   id: string;
   chunks: string[];
   attempts: number;
-}
-
-interface DeferredCronDispatch {
-  jobId: string;
-  matchedMinuteMs: number;
-}
-
-interface CronDispatchJournal {
-  batch: ActiveBatch;
-  occurrences: DeferredCronDispatch[];
-  deferredSuffix?: DeferredCronDispatch[];
 }
 
 type KeepAliveRescueOutcome = "rescued" | "skipped" | "retry";
@@ -414,8 +417,458 @@ function isSameCompletedAttempt(
   );
 }
 
-function trackerTargetKey(item: Pick<JobRunTracker, "repo" | "workflow" | "ref">): string {
-  return `${item.repo.toLowerCase()}#${item.workflow}#${item.ref || "main"}`;
+function configuredJobsById(config: HubConfig): Map<string, JobConfig> {
+  const pendingIds = new Set(config.pendingCleanupJobIds);
+  return new Map(config.jobs.filter((job) => !pendingIds.has(job.id)).map((job) => [job.id, job] as const));
+}
+
+function findConfiguredJob(config: HubConfig, jobId: string): JobConfig | undefined {
+  if (config.pendingCleanupJobIds?.includes(jobId)) return undefined;
+  return config.jobs.find((job) => job.id === jobId);
+}
+
+function isCurrentJobIdentity(
+  configured: JobConfig | undefined,
+  identity: Pick<JobConfig, "repo" | "workflow" | "ref" | "generation">,
+): configured is JobConfig {
+  return configured !== undefined &&
+    configured.generation === identity.generation &&
+    isSameJobTarget(configured, identity);
+}
+
+function isTrackerMatchingConfiguredJob(item: JobRunTracker, config: HubConfig): boolean {
+  return isCurrentJobIdentity(findConfiguredJob(config, item.jobId), item);
+}
+
+async function isTrackerStillConfiguredFresh(
+  env: AppEnv,
+  item: JobRunTracker,
+  cachedConfig: HubConfig,
+): Promise<boolean> {
+  if (!isTrackerMatchingConfiguredJob(item, cachedConfig)) {
+    return false;
+  }
+  const freshConfig = await loadHubConfig(env);
+  return isTrackerMatchingConfiguredJob(item, freshConfig);
+}
+
+/**
+ * Retires any tracker (unsettled or settled pending delivery) whose job was deleted
+ * or replaced with a different `(repo, workflow, ref)` target, preserving numeric
+ * `runId` claims and invalidating cached `pendingDigestChunks` on modified batches.
+ */
+function retireStaleItemsFromBatch(
+  state: HubPersistedState,
+  batch: ActiveBatchInternal,
+  config: HubConfig,
+  nowMs: number,
+): boolean {
+  const keptItems: JobRunTrackerWithAttempt[] = [];
+  let modified = false;
+  for (const item of batch.items) {
+    if (!isTrackerMatchingConfiguredJob(item, config)) {
+      if (typeof item.runId === "number" && Number.isSafeInteger(item.runId)) {
+        recordSchedulerClaim(state, item.runId, nowMs);
+      }
+      clearRerunMarkers(item);
+      modified = true;
+      continue;
+    }
+    keptItems.push(item);
+  }
+  if (modified) {
+    batch.items = keptItems;
+    delete batch.pendingDigestChunks;
+  }
+  return modified;
+}
+
+function retireStaleActiveBatchItems(
+  state: HubPersistedState,
+  config: HubConfig,
+  nowMs: number,
+): boolean {
+  let changed = false;
+  const nextBatches: ActiveBatch[] = [];
+  for (const batch of state.activeBatches as ActiveBatchInternal[]) {
+    const hadItems = batch.items.length > 0;
+    if (retireStaleItemsFromBatch(state, batch, config, nowMs)) {
+      changed = true;
+    }
+    if (batch.items.length > 0) {
+      nextBatches.push(batch);
+    } else if (hadItems) {
+      changed = true;
+    }
+  }
+  if (changed) {
+    state.activeBatches = nextBatches;
+  }
+  return changed;
+}
+
+function shouldUpdateLatestRun(
+  existing: LatestRunSummaryWithAttempt | undefined,
+  candidateFinishedAtIso: string,
+  candidateRunId?: number,
+  candidateRunAttempt?: number,
+): boolean {
+  if (!existing) {
+    return true;
+  }
+  if (typeof candidateRunId === "number" && existing.runId === candidateRunId) {
+    const existingAttempt = parseRunAttempt(existing.runAttempt) ?? 0;
+    const nextAttempt = candidateRunAttempt ?? 0;
+    if (nextAttempt > existingAttempt) return true;
+    if (nextAttempt < existingAttempt) return false;
+  }
+  const existingMs = Date.parse(existing.finishedAt);
+  const candidateMs = Date.parse(candidateFinishedAtIso);
+  if (Number.isFinite(existingMs) && Number.isFinite(candidateMs) && existingMs > candidateMs) {
+    return false;
+  }
+  return true;
+}
+
+function recordDispatchFailureLatestRun(
+  state: HubPersistedState,
+  config: HubConfig,
+  item: JobRunTracker,
+  recordedAtIso: string,
+  nowMs: number,
+): boolean {
+  if (item.status !== "dispatch_failed") {
+    return false;
+  }
+  if (!isTrackerMatchingConfiguredJob(item, config)) {
+    return false;
+  }
+  const existing = state.latestRuns[item.jobId] as LatestRunSummaryWithAttempt | undefined;
+  if (!shouldUpdateLatestRun(existing, recordedAtIso)) {
+    return false;
+  }
+  if (
+    existing?.runSource === "scheduler" &&
+    typeof existing.runId === "number" &&
+    Number.isSafeInteger(existing.runId)
+  ) {
+    recordSchedulerClaim(state, existing.runId, nowMs);
+  }
+  const summary = item.errorDetail ? `触发请求失败: ${item.errorDetail}` : "触发请求失败";
+  const latest: LatestRunSummaryWithAttempt = {
+    jobId: item.jobId,
+    generation: item.generation,
+    status: "dispatch_failed",
+    conclusion: null,
+    finishedAt: recordedAtIso,
+    summary,
+    runSource: "scheduler",
+    repo: item.repo,
+    workflow: item.workflow,
+    ref: item.ref,
+  };
+  state.latestRuns[item.jobId] = latest;
+  return true;
+}
+
+function isLatestRunMatchingConfiguredJob(
+  latest: LatestRunSummaryWithAttempt | undefined,
+  job: JobConfig | undefined,
+): latest is LatestRunSummaryWithAttempt {
+  return latest !== undefined && job !== undefined && latest.generation === job.generation &&
+    (typeof latest.repo !== "string" || typeof latest.workflow !== "string" ||
+      isSameJobTarget(job, { repo: latest.repo, workflow: latest.workflow, ref: latest.ref }));
+}
+
+function retireStaleCronReceipts(
+  state: HubPersistedState,
+  configured: ReadonlyMap<string, JobConfig>,
+  initial: ReadonlyMap<string, JobConfig> = configured,
+): boolean {
+  const generations = state.firedJobGenerations ?? {};
+  const isCurrent = (jobId: string): boolean => {
+    const job = configured.get(jobId);
+    const generation = Object.hasOwn(generations, jobId) ? generations[jobId] : undefined;
+    if (!job || job.generation !== generation) return false;
+    if (generation !== undefined) return true;
+    return isCurrentJobIdentity(initial.get(jobId), job);
+  };
+
+  let changed = false;
+  for (const key of Object.keys(state.firedMap)) {
+    let jobId = key;
+    if (key.startsWith(CRON_RECEIPT_PREFIX)) {
+      const separator = key.indexOf(":", CRON_RECEIPT_PREFIX.length);
+      if (separator < 0) continue;
+      jobId = key.slice(separator + 1);
+    } else if (key.startsWith("\0")) {
+      continue;
+    }
+    if (!isCurrent(jobId)) {
+      delete state.firedMap[key];
+      changed = true;
+    }
+  }
+  for (const jobId of Object.keys(generations)) {
+    if (!isCurrent(jobId)) {
+      delete generations[jobId];
+      changed = true;
+    }
+  }
+  return changed;
+}
+
+function snapshotSchedulerState(state: HubPersistedState) {
+  const batches = state.activeBatches as ActiveBatchInternal[];
+  return {
+    batches: new Map(batches.map((batch) => [
+      batch.batchId,
+      { before: structuredClone(batch), working: batch },
+    ] as const)),
+    latestRuns: { ...state.latestRuns },
+  };
+}
+
+function samePersistedValue(a: unknown, b: unknown): boolean {
+  return JSON.stringify(a) === JSON.stringify(b);
+}
+
+function indexBatchItems(items: readonly JobRunTrackerWithAttempt[]) {
+  const counts = new Map<string, number>();
+  return new Map(items.map((item) => {
+    // A batch can contain several deferred occurrences of the same job in dispatch order.
+    const identity = JSON.stringify([item.jobId, item.generation, jobTargetTupleKey(item)]);
+    const ordinal = counts.get(identity) ?? 0;
+    counts.set(identity, ordinal + 1);
+    return [`${identity}:${ordinal}`, item] as const;
+  }));
+}
+
+function observedTrackerAttempt(
+  item: JobRunTrackerWithAttempt,
+  before: JobRunTrackerWithAttempt | undefined,
+  latestRuns: HubPersistedState["latestRuns"],
+): number {
+  const latest = latestRuns[item.jobId] as LatestRunSummaryWithAttempt | undefined;
+  const settledAttempt = isItemSettled(item) && item.runId !== undefined &&
+    latest?.runId === item.runId && latest.finishedAt === item.completedAt
+    ? parseRunAttempt(latest.runAttempt)
+    : undefined;
+  const priorAttempt = isItemSettled(item) && before?.runId === item.runId &&
+    before?.retryCount === item.retryCount
+    ? parseRunAttempt(before.highestObservedAttempt)
+    : undefined;
+  return Math.max(
+    parseRunAttempt(item.highestObservedAttempt) ?? 0,
+    parseRunAttempt(item.rerunFromAttempt) ?? 0,
+    parseRunAttempt(item.pendingCompletion?.runAttempt) ?? 0,
+    settledAttempt ?? 0,
+    priorAttempt ?? 0,
+  );
+}
+
+function trackerProgress(item: JobRunTrackerWithAttempt): number {
+  if (isItemSettled(item)) return 3;
+  if (item.pendingCompletion) return 2;
+  return item.status === "running" ? 1 : 0;
+}
+
+function mergeTrackerProgress(
+  before: JobRunTrackerWithAttempt | undefined,
+  local: JobRunTrackerWithAttempt,
+  fresh: JobRunTrackerWithAttempt,
+  localRuns: HubPersistedState["latestRuns"],
+  freshRuns: HubPersistedState["latestRuns"],
+): JobRunTrackerWithAttempt {
+  if (samePersistedValue(local, before)) return fresh;
+  if (samePersistedValue(fresh, before)) return local;
+
+  const localAttempt = observedTrackerAttempt(local, before, localRuns);
+  const freshAttempt = observedTrackerAttempt(fresh, before, freshRuns);
+  const order = local.retryCount - fresh.retryCount ||
+    localAttempt - freshAttempt ||
+    trackerProgress(local) - trackerProgress(fresh) ||
+    local.redeliverCount - fresh.redeliverCount ||
+    parseTimestampOrNegInf(local.lastPolledAt) - parseTimestampOrNegInf(fresh.lastPolledAt);
+  const winner = order > 0 ? local : fresh;
+  const merged = { ...winner, redeliverCount: Math.max(local.redeliverCount, fresh.redeliverCount) };
+  if (!isItemSettled(merged) && local.runId !== undefined && local.runId === fresh.runId) {
+    const highest = Math.max(localAttempt, freshAttempt);
+    if (highest > 0) merged.highestObservedAttempt = highest;
+  }
+  return merged;
+}
+
+function mergeActiveBatchProgress(
+  before: ActiveBatchInternal | undefined,
+  local: ActiveBatchInternal,
+  fresh: ActiveBatchInternal,
+  localRuns: HubPersistedState["latestRuns"],
+  freshRuns: HubPersistedState["latestRuns"],
+): ActiveBatchInternal {
+  if (samePersistedValue(local, before)) return fresh;
+  if (samePersistedValue(fresh, before)) return local;
+
+  const beforeItems = indexBatchItems(before?.items ?? []);
+  const localItems = indexBatchItems(local.items);
+  const freshItems = indexBatchItems(fresh.items);
+  const items: JobRunTrackerWithAttempt[] = [];
+  const itemKeys: string[] = [];
+  for (const [key, localItem] of localItems) {
+    const freshItem = freshItems.get(key);
+    if (freshItem) {
+      items.push(mergeTrackerProgress(beforeItems.get(key), localItem, freshItem, localRuns, freshRuns));
+    } else if (!beforeItems.has(key)) {
+      items.push(localItem);
+    } else {
+      continue;
+    }
+    itemKeys.push(key);
+  }
+  for (const [key, freshItem] of freshItems) {
+    if (localItems.has(key) || beforeItems.has(key)) continue;
+    items.push(freshItem);
+    itemKeys.push(key);
+  }
+
+  const deliveryChanged = (batch: ActiveBatchInternal) =>
+    batch.notifyAttempts !== before?.notifyAttempts ||
+    !samePersistedValue(batch.pendingDigestChunks, before?.pendingDigestChunks);
+  const localAttempts = local.notifyAttempts ?? 0;
+  const freshAttempts = fresh.notifyAttempts ?? 0;
+  const useLocalDelivery = deliveryChanged(local) &&
+    (!deliveryChanged(fresh) || localAttempts > freshAttempts ||
+      (localAttempts === freshAttempts &&
+        (local.pendingDigestChunks?.length ?? Infinity) < (fresh.pendingDigestChunks?.length ?? Infinity)));
+  const delivery = useLocalDelivery ? local : fresh;
+  const deliveryKeys = useLocalDelivery ? localItems.keys() : freshItems.keys();
+  const canReuseDigest = items.every(isItemSettled) && samePersistedValue(itemKeys, [...deliveryKeys]);
+  return {
+    ...fresh,
+    items,
+    lastPolledAt: parseTimestampOrNegInf(local.lastPolledAt) > parseTimestampOrNegInf(fresh.lastPolledAt)
+      ? local.lastPolledAt
+      : fresh.lastPolledAt,
+    notifyAttempts: Math.max(localAttempts, freshAttempts) || undefined,
+    pendingDigestChunks: canReuseDigest ? delivery.pendingDigestChunks : undefined,
+  };
+}
+
+/**
+ * Reloads live KV config for revalidation, falling back to an explicit in-memory
+ * `adHocConfig` ONLY when `STATE_KV` has no persisted `DYNAMIC_JOBS_KV_KEY` override
+ * (e.g., programmatic/unit-test calls to `triggerManualBatch` on an empty KV store).
+ */
+async function loadConfigForDispatchRevalidation(
+  env: AppEnv,
+  adHocConfig?: HubConfig,
+): Promise<HubConfig> {
+  if (adHocConfig) {
+    const kvOverride = await env.STATE_KV.get(DYNAMIC_JOBS_KV_KEY);
+    if (!kvOverride) {
+      return adHocConfig;
+    }
+  }
+  return await loadHubConfig(env);
+}
+
+/** Reconciles the scheduler's changes with the latest visible KV snapshots before saving. */
+async function reconcileStateWithFreshConfigBeforeSave(
+  env: AppEnv,
+  initialConfig: HubConfig,
+  baseline: ReturnType<typeof snapshotSchedulerState>,
+  state: HubPersistedState,
+  nowMs: number,
+  adHocConfig?: HubConfig,
+): Promise<void> {
+  const [freshConfig, freshState] = await Promise.all([
+    loadConfigForDispatchRevalidation(env, adHocConfig),
+    loadHubState(env),
+  ]);
+  const freshById = configuredJobsById(freshConfig);
+  retireStaleCronReceipts(state, freshById, configuredJobsById(initialConfig));
+  retireStaleCronReceipts(freshState, freshById);
+
+  const configuredIds = new Set(freshConfig.jobs.map((job) => job.id));
+  state.pausedJobs = freshState.pausedJobs.filter((jobId) => configuredIds.has(jobId));
+  state.pausedJobGenerations = freshState.pausedJobGenerations;
+
+  const freshBatches = new Map((freshState.activeBatches as ActiveBatchInternal[])
+    .map((batch) => [batch.batchId, batch] as const));
+  const localBatchIds = new Set(state.activeBatches.map((batch) => batch.batchId));
+  const mergedBatches: ActiveBatchInternal[] = [];
+  for (const local of state.activeBatches as ActiveBatchInternal[]) {
+    const before = baseline.batches.get(local.batchId)?.before;
+    const fresh = freshBatches.get(local.batchId);
+    if (fresh) {
+      mergedBatches.push(mergeActiveBatchProgress(before, local, fresh, state.latestRuns, freshState.latestRuns));
+    } else if (!before) {
+      mergedBatches.push(local);
+    }
+  }
+  for (const fresh of freshBatches.values()) {
+    if (localBatchIds.has(fresh.batchId)) continue;
+    const original = baseline.batches.get(fresh.batchId);
+    if (!original) {
+      mergedBatches.push(fresh);
+    } else if (original.working.items.length > 0 && !samePersistedValue(original.before, fresh)) {
+      // A locally delivered batch can still have a newer retry in the fresh state.
+      const merged = mergeActiveBatchProgress(
+        original.before, original.working, fresh, state.latestRuns, freshState.latestRuns,
+      );
+      if (merged.items.some((item) => !isItemSettled(item))) mergedBatches.push(merged);
+    }
+  }
+  state.activeBatches = mergedBatches;
+  retireStaleActiveBatchItems(state, freshConfig, nowMs);
+
+  for (const [key, ts] of Object.entries(freshState.firedMap)) {
+    if (key.startsWith(RUN_OBSERVATION_PREFIX)) continue;
+    if (
+      (key.startsWith(CRON_RECEIPT_PREFIX) || key.startsWith(CRON_JOURNAL_DONE_PREFIX)) &&
+      ts < nowMs - DEFERRED_DISPATCH_MAX_AGE_MS
+    ) continue;
+    const local = Object.hasOwn(state.firedMap, key) ? state.firedMap[key] : undefined;
+    state.firedMap[key] = Math.max(local ?? ts, ts);
+  }
+  mergeRunObservations(state, freshState.firedMap);
+  if (freshState.firedJobGenerations) {
+    state.firedJobGenerations = { ...state.firedJobGenerations, ...freshState.firedJobGenerations };
+  }
+
+  const latestRuns = { ...freshState.latestRuns };
+  for (const [jobId, latest] of Object.entries(latestRuns) as Array<[string, LatestRunSummaryWithAttempt]>) {
+    const candidate: LatestRunSummaryWithAttempt | undefined = latest;
+    if (!isLatestRunMatchingConfiguredJob(candidate, freshById.get(jobId))) {
+      if (latest?.runSource === "scheduler" && typeof latest.runId === "number" && Number.isSafeInteger(latest.runId)) {
+        recordSchedulerClaim(state, latest.runId, nowMs);
+      }
+      delete latestRuns[jobId];
+    }
+  }
+  for (const [jobId, latest] of Object.entries(state.latestRuns) as Array<[string, LatestRunSummaryWithAttempt]>) {
+    if (latest === baseline.latestRuns[jobId] || !isLatestRunMatchingConfiguredJob(latest, freshById.get(jobId))) {
+      continue;
+    }
+    const persisted = latestRuns[jobId] as LatestRunSummaryWithAttempt | undefined;
+    if (shouldUpdateLatestRun(persisted, latest.finishedAt, latest.runId, parseRunAttempt(latest.runAttempt))) {
+      const sameRun = typeof persisted?.runId === "number" && persisted.runId === latest.runId;
+      const sameAttempt =
+        parseRunAttempt(persisted?.runAttempt) === parseRunAttempt(latest.runAttempt);
+      latestRuns[jobId] =
+        sameRun &&
+        sameAttempt &&
+        persisted &&
+        persisted.finishedAt === latest.finishedAt &&
+        persisted.status === latest.status &&
+        persisted.conclusion === latest.conclusion &&
+        latest.summary === undefined &&
+        persisted.summary !== undefined
+          ? { ...latest, summary: persisted.summary }
+          : latest;
+    }
+  }
+  state.latestRuns = latestRuns;
 }
 
 // Namespaced entries share the persisted state record with job fire times and summaries.
@@ -580,6 +1033,7 @@ function collectClaimedRunIds(
 }
 
 async function dispatchJobsIntoBatch(params: {
+  env: AppEnv;
   pat: string;
   jobs: JobConfig[];
   source: "cron" | "telegram" | "http";
@@ -589,13 +1043,27 @@ async function dispatchJobsIntoBatch(params: {
   budget: SubrequestBudget;
   extraInputs?: Record<string, string>;
   beforeDispatch?: (batch: ActiveBatch) => Promise<void>;
-}): Promise<{ batch: ActiveBatch; dispatchedJobIds: string[]; deferredJobs: JobConfig[] }> {
+  beforeItemDispatch?: (batchId: string, index: number, item: JobRunTracker) => Promise<void>;
+  adHocConfig?: HubConfig;
+}): Promise<{
+  batch: ActiveBatch;
+  dispatchedJobIds: string[];
+  attemptedIndices: number[];
+  skippedJobIds: string[];
+  deferredJobs: JobConfig[];
+  acceptedCount: number;
+  indeterminateCount: number;
+  failedCount: number;
+}> {
   const nowIso = new Date(params.nowMs).toISOString();
   const available = Math.max(0, params.budget.limit - params.budget.used);
   let requestStartedAtMs = Math.max(params.nowMs, Date.now() + params.clockOffsetMs);
   const intentStartedAt = new Date(requestStartedAtMs).toISOString();
-  const items = params.jobs.slice(0, available).map((job): JobRunTracker => ({
+  const isCron = params.source === "cron";
+  const candidates = isCron ? params.jobs.slice(0, available) : params.jobs;
+  const items = candidates.map((job): JobRunTracker => ({
     jobId: job.id,
+    generation: job.generation,
     jobName: job.name,
     repo: job.repo,
     workflow: job.workflow,
@@ -620,12 +1088,43 @@ async function dispatchJobsIntoBatch(params: {
     items,
   };
 
+  let acceptedCount = 0;
+  let indeterminateCount = 0;
+  let failedCount = 0;
+
+  const attemptedIndices: number[] = [];
+  const skippedJobIds: string[] = [];
+  let consideredCount = 0;
   if (items.length > 0) await params.beforeDispatch?.(batch);
-  for (const item of items) {
-    spendSubrequests(params.budget, 1);
+  for (const [index, item] of items.entries()) {
+    if (!canSpendSubrequests(params.budget, 1)) break;
+    consideredCount += 1;
+    const [config, state] = await Promise.all([
+      loadConfigForDispatchRevalidation(params.env, params.adHocConfig),
+      isCron ? loadHubState(params.env) : undefined,
+    ]);
+    const configured = findConfiguredJob(config, item.jobId);
+    if (
+      !isCurrentJobIdentity(configured, item) ||
+      (isCron && (configured.enabled === false || state?.pausedJobs.includes(item.jobId)))
+    ) {
+      skippedJobIds.push(item.jobId);
+      continue;
+    }
+
     // The item array retains send order when requests start in the same millisecond.
     requestStartedAtMs = Math.max(requestStartedAtMs, Date.now() + params.clockOffsetMs);
     item.dispatchedAt = new Date(requestStartedAtMs).toISOString();
+    if (params.beforeItemDispatch) {
+      await params.beforeItemDispatch(batch.batchId, index, item);
+      const freshConfig = await loadConfigForDispatchRevalidation(params.env, params.adHocConfig);
+      if (!isCurrentJobIdentity(findConfiguredJob(freshConfig, item.jobId), item)) {
+        skippedJobIds.push(item.jobId);
+        continue;
+      }
+    }
+    attemptedIndices.push(index);
+    spendSubrequests(params.budget, 1);
     const outcome = await dispatchWorkflowDetailed({
       pat: params.pat,
       repo: item.repo,
@@ -633,17 +1132,46 @@ async function dispatchJobsIntoBatch(params: {
       ref: item.ref,
       inputs: item.inputs,
     });
-    if (typeof outcome === "object") {
+    if (outcome === "accepted") {
+      acceptedCount += 1;
+    } else if (outcome === "indeterminate") {
+      // Keep item tracked as "dispatched" for reconciliation, but report separately from confirmed accepted.
+      indeterminateCount += 1;
+    } else {
+      failedCount += 1;
       item.status = "dispatch_failed";
+      item.completedAt = item.dispatchedAt;
       item.errorDetail = outcome.error;
     }
   }
 
+  batch.items = attemptedIndices.map((index) => items[index]!);
   return {
     batch,
-    dispatchedJobIds: items.map((item) => item.jobId),
-    deferredJobs: params.jobs.slice(items.length),
+    dispatchedJobIds: batch.items.map((item) => item.jobId),
+    attemptedIndices,
+    skippedJobIds,
+    deferredJobs: params.jobs.slice(consideredCount),
+    acceptedCount,
+    indeterminateCount,
+    failedCount,
   };
+}
+
+export interface TriggerManualBatchResult {
+  ok: boolean;
+  error?: string;
+  batch: ActiveBatch;
+  accepted: number;
+  indeterminate: number;
+  failed: number;
+  skipped: number;
+  skippedJobIds: string[];
+  unattempted: number;
+  unattemptedJobIds: string[];
+  /** Backward-compatible alias for `unattempted` (manual jobs are NOT queued for deferred auto-run). */
+  deferred: number;
+  deferredCount?: number;
 }
 
 export async function triggerManualBatch(params: {
@@ -653,7 +1181,7 @@ export async function triggerManualBatch(params: {
   extraInputs?: Record<string, string>;
   nowMs?: number;
   subrequestLimit?: number;
-}): Promise<{ ok: boolean; error?: string; batch: ActiveBatch; deferredCount?: number }> {
+}): Promise<TriggerManualBatchResult> {
   const invocationStartedAt = Date.now();
   const nowMs = params.nowMs ?? invocationStartedAt;
   const emptyBatch: ActiveBatch = {
@@ -665,15 +1193,36 @@ export async function triggerManualBatch(params: {
   };
 
   if (!params.env.GITHUB_PAT) {
-    return { ok: false, error: "未配置 GITHUB_PAT Secret", batch: emptyBatch };
+    return {
+      ok: false,
+      error: "未配置 GITHUB_PAT Secret",
+      batch: emptyBatch,
+      accepted: 0,
+      indeterminate: 0,
+      failed: 0,
+      skipped: 0,
+      skippedJobIds: [],
+      unattempted: 0,
+      unattemptedJobIds: [],
+      deferred: 0,
+    };
   }
 
-  const config = await loadHubConfig(params.env);
+  const [kvOverrideAtStart, config] = await Promise.all([
+    params.env.STATE_KV.get(DYNAMIC_JOBS_KV_KEY),
+    loadHubConfig(params.env),
+  ]);
+  const adHocConfig: HubConfig | undefined =
+    !kvOverrideAtStart && config.jobs.length === 0 && params.jobs.length > 0
+      ? { ...config, jobs: params.jobs }
+      : undefined;
+  const effectiveInitialConfig = adHocConfig ?? config;
   const defaultTz = config.timezone || params.env.DEFAULT_TIMEZONE || "Asia/Shanghai";
   const label = `${formatLocalDateTime(nowMs, defaultTz)} 手动触发`;
   const budget = createSubrequestBudget(params.subrequestLimit ?? MAX_SUBREQUESTS_PER_INVOCATION);
 
-  const { batch, deferredJobs } = await dispatchJobsIntoBatch({
+  const dispatchRes = await dispatchJobsIntoBatch({
+    env: params.env,
     pat: params.env.GITHUB_PAT,
     jobs: params.jobs,
     source: params.source,
@@ -682,33 +1231,72 @@ export async function triggerManualBatch(params: {
     clockOffsetMs: nowMs - invocationStartedAt,
     budget,
     extraInputs: params.extraInputs,
+    adHocConfig,
   });
+  const { batch, deferredJobs } = dispatchRes;
 
   if (batch.items.length > 0) {
     const state = await loadHubState(params.env);
-    if (batch.items.every(isItemSettled)) {
+    const baseline = snapshotSchedulerState(state);
+    const deliveryConfig = await loadConfigForDispatchRevalidation(params.env, adHocConfig);
+    let stateDirty = retireStaleItemsFromBatch(state, batch, deliveryConfig, nowMs);
+    for (const item of batch.items) {
+      if (item.status === "dispatch_failed") {
+        const recordedAt = item.completedAt || item.dispatchedAt || new Date(nowMs).toISOString();
+        if (recordDispatchFailureLatestRun(state, deliveryConfig, item, recordedAt, nowMs)) {
+          stateDirty = true;
+        }
+      }
+    }
+    if (batch.items.length > 0 && batch.items.every(isItemSettled)) {
       const outcome = await tryDeliverSettledBatch({
-        batch: batch as ActiveBatchInternal,
-        config,
+        batch,
+        config: deliveryConfig,
         env: params.env,
         nowMs,
         budget,
       });
       if (outcome === "deferred" || outcome === "partial") {
-        // Preserve settled batch (and any unsent chunk suffix) so the next tick delivers cleanly.
         state.activeBatches.push(batch);
-        await saveHubState(params.env, state, nowMs);
+        stateDirty = true;
       }
-    } else {
+    } else if (batch.items.length > 0) {
       state.activeBatches.push(batch);
+      stateDirty = true;
+    }
+    if (stateDirty) {
+      await reconcileStateWithFreshConfigBeforeSave(
+        params.env,
+        effectiveInitialConfig,
+        baseline,
+        state,
+        nowMs,
+        adHocConfig,
+      );
       await saveHubState(params.env, state, nowMs);
     }
   }
 
+  const accepted = dispatchRes.acceptedCount;
+  const indeterminate = dispatchRes.indeterminateCount;
+  const failed = dispatchRes.failedCount;
+  const { skippedJobIds } = dispatchRes;
+  const unattemptedJobIds = deferredJobs.map((job) => job.id);
+  const unattempted = unattemptedJobIds.length;
+  const deferred = unattempted;
+
   return {
     ok: true,
     batch,
-    ...(deferredJobs.length > 0 ? { deferredCount: deferredJobs.length } : {}),
+    accepted,
+    indeterminate,
+    failed,
+    skipped: skippedJobIds.length,
+    skippedJobIds,
+    unattempted,
+    unattemptedJobIds,
+    deferred,
+    ...(deferred > 0 ? { deferredCount: deferred } : {}),
   };
 }
 
@@ -720,12 +1308,20 @@ async function finalizeCompletedItem(params: {
   runAttempt: number | undefined;
   pat: string;
   env: AppEnv;
+  config: HubConfig;
   state: HubPersistedState;
   budget: SubrequestBudget;
   regexBudget: RegexStepBudget;
-}): Promise<void> {
+}): Promise<"completed" | "stale" | "retired"> {
   const { item, runId, conclusion, completedAt, runAttempt } = params;
-  const existingLatest = params.state.latestRuns[item.jobId];
+  const claimTs = Number.isFinite(Date.parse(item.lastPolledAt ?? completedAt))
+    ? Date.parse(item.lastPolledAt ?? completedAt)
+    : Date.now();
+  if (!(await isTrackerStillConfiguredFresh(params.env, item, params.config))) {
+    recordSchedulerClaim(params.state, runId, claimTs);
+    clearRerunMarkers(item);
+    return "retired";
+  }
 
   const configuredTail = Number(params.env.LOG_TAIL_LINES || 4);
   const digestLines =
@@ -745,10 +1341,23 @@ async function finalizeCompletedItem(params: {
       })
     : undefined;
 
-  if (logResult && item.pendingCompletion &&
-      await discardStalePendingCompletion(params.env, params.state, item, runId)) {
-    return;
+  // Re-check fresh config after log fetch so a concurrent deletion/retarget during log fetch
+  // cannot restore `latestRuns` or emit a digest for a deleted job.
+  if (!(await isTrackerStillConfiguredFresh(params.env, item, params.config))) {
+    recordSchedulerClaim(params.state, runId, claimTs);
+    clearRerunMarkers(item);
+    return "retired";
   }
+
+  if (
+    logResult &&
+    item.pendingCompletion &&
+    (await discardStalePendingCompletion(params.env, params.state, item, runId))
+  ) {
+    return "stale";
+  }
+
+  const existingLatest = params.state.latestRuns[item.jobId] as LatestRunSummaryWithAttempt | undefined;
 
   item.status = "completed";
   item.conclusion = conclusion;
@@ -781,38 +1390,60 @@ async function finalizeCompletedItem(params: {
       : reusableSummary;
   const liveDigestObservedAt = earliestDigestObservation(params.state, runId);
 
-  const latest: LatestRunSummaryWithAttempt = {
-    jobId: item.jobId,
-    runId,
-    ...(runAttempt === undefined ? {} : { runAttempt }),
-    status: "completed",
-    conclusion: item.conclusion,
-    finishedAt: item.completedAt,
-    durationSeconds,
-    htmlUrl: item.htmlUrl,
-    summary: cacheableSummary,
-    runSource: "scheduler",
-    ...(liveDigestObservedAt ? { liveDigestObservedAt } : {}),
-    repo: item.repo,
-    workflow: item.workflow,
-    ref: item.ref,
-  };
-  params.state.latestRuns[item.jobId] = latest;
-  recordSchedulerClaim(params.state, runId, Date.parse(item.lastPolledAt ?? completedAt));
+  if (shouldUpdateLatestRun(existingLatest, item.completedAt, runId, runAttempt)) {
+    if (
+      existingLatest?.runSource === "scheduler" &&
+      typeof existingLatest.runId === "number" &&
+      Number.isSafeInteger(existingLatest.runId) &&
+      existingLatest.runId !== runId
+    ) {
+      recordSchedulerClaim(params.state, existingLatest.runId, claimTs);
+    }
+    const latest: LatestRunSummaryWithAttempt = {
+      jobId: item.jobId,
+      generation: item.generation,
+      runId,
+      ...(runAttempt === undefined ? {} : { runAttempt }),
+      status: "completed",
+      conclusion: item.conclusion,
+      finishedAt: item.completedAt,
+      durationSeconds,
+      htmlUrl: item.htmlUrl,
+      summary: cacheableSummary,
+      runSource: "scheduler",
+      ...(liveDigestObservedAt ? { liveDigestObservedAt } : {}),
+      repo: item.repo,
+      workflow: item.workflow,
+      ref: item.ref,
+    };
+    params.state.latestRuns[item.jobId] = latest;
+  }
+  recordSchedulerClaim(params.state, runId, claimTs);
+  return "completed";
 }
 
 async function pollSingleItem(
   item: JobRunTrackerWithAttempt,
   batchCreatedAtMs: number,
   env: AppEnv,
+  config: HubConfig,
   state: HubPersistedState,
   nowMs: number,
   budget: SubrequestBudget,
   regexBudget: RegexStepBudget,
   bypassMinAge = false,
-): Promise<boolean> {
+): Promise<"unchanged" | "updated" | "retired"> {
   if (isItemSettled(item) || !env.GITHUB_PAT) {
-    return false;
+    return "unchanged";
+  }
+
+  // Never poll, redeliver, retry, or write latestRuns for a deleted or replaced job identity.
+  if (!isTrackerMatchingConfiguredJob(item, config)) {
+    if (typeof item.runId === "number" && Number.isSafeInteger(item.runId)) {
+      recordSchedulerClaim(state, item.runId, nowMs);
+    }
+    clearRerunMarkers(item);
+    return "retired";
   }
 
   const pat = env.GITHUB_PAT;
@@ -822,14 +1453,14 @@ async function pollSingleItem(
   if (item.pendingCompletion && typeof item.runId === "number") {
     const { pendingCompletion: pending, runId } = item;
     if (await discardStalePendingCompletion(env, state, item, runId)) {
-      if (!canSpendSubrequests(budget, 1)) return true;
+      if (!canSpendSubrequests(budget, 1)) return "updated";
       bypassMinAge = true;
     } else {
       if (invocationCanFetchLogs(budget) && !canSpendSubrequests(budget, LOG_TAIL_FETCH_COST)) {
-        return false;
+        return "unchanged";
       }
       item.lastPolledAt = nowIso;
-      await finalizeCompletedItem({
+      const finalized = await finalizeCompletedItem({
         item,
         runId,
         conclusion: pending.conclusion,
@@ -837,21 +1468,22 @@ async function pollSingleItem(
         runAttempt: parseRunAttempt(pending.runAttempt),
         pat,
         env,
+        config,
         state,
         budget,
         regexBudget,
       });
-      return true;
+      return finalized === "retired" ? "retired" : "updated";
     }
   }
 
   if (!canSpendSubrequests(budget, 1)) {
-    return false;
+    return "unchanged";
   }
 
   const dispatchedMs = Date.parse(item.dispatchedAt);
   if (!bypassMinAge && Number.isFinite(dispatchedMs) && nowMs - dispatchedMs < MIN_AGE_BEFORE_POLL_MS) {
-    return false;
+    return "unchanged";
   }
 
   item.lastPolledAt = nowIso;
@@ -884,57 +1516,83 @@ async function pollSingleItem(
         clearRerunMarkers(item);
         item.errorDetail = `查询 GitHub 运行记录持续失败（HTTP ${lookup.status}）且超过 ${item.timeoutMinutes} 分钟上限`;
       }
-      return true;
+      return "updated";
     } else {
       const elapsedSinceDispatch = nowMs - dispatchedMs;
       if (elapsedSinceDispatch >= REDELIVER_AFTER_MS && item.redeliverCount < 1 && !item.redelivered) {
+        if (!(await isTrackerStillConfiguredFresh(env, item, config))) {
+          clearRerunMarkers(item);
+          return "retired";
+        }
         if (!canSpendSubrequests(budget, 1)) {
-          return true;
+          return "updated";
         }
         spendSubrequests(budget, 1);
         item.redeliverCount += 1;
-        try {
-          const redeliver = await dispatchWorkflow({
-            pat,
-            repo: item.repo,
-            workflow: item.workflow,
-            ref: item.ref,
-            inputs: item.inputs,
-          });
-          if (redeliver.ok) {
-            item.dispatchedAt = nowIso;
-            console.log(
-              JSON.stringify({
-                event: "missed_run_redelivered",
-                jobId: item.jobId,
-                repo: item.repo,
-              }),
-            );
-          } else {
-            item.status = "dispatch_failed";
-            item.errorDetail = redeliver.errorDetail;
-          }
-        } catch {
+        const redeliver = await dispatchWorkflowDetailed({
+          pat,
+          repo: item.repo,
+          workflow: item.workflow,
+          ref: item.ref,
+          inputs: item.inputs,
+        });
+        if (redeliver === "accepted") {
+          item.dispatchedAt = nowIso;
+          console.log(
+            JSON.stringify({
+              event: "missed_run_redelivered",
+              jobId: item.jobId,
+              repo: item.repo,
+            }),
+          );
+        } else if (redeliver === "indeterminate") {
           // GitHub may have accepted the request. Keep the original lookup window.
           item.redelivered = true;
+        } else {
+          item.status = "dispatch_failed";
+          item.completedAt = nowIso;
+          clearRerunMarkers(item);
+          item.errorDetail = redeliver.error;
+          const freshConfigForFail = await loadHubConfig(env);
+          recordDispatchFailureLatestRun(state, freshConfigForFail, item, nowIso, nowMs);
         }
-        return true;
+        return "updated";
       }
 
       if (elapsedSinceDispatch >= MISSED_GIVE_UP_AFTER_MS) {
+        if (!(await isTrackerStillConfiguredFresh(env, item, config))) {
+          clearRerunMarkers(item);
+          return "retired";
+        }
         item.status = "missed";
         item.completedAt = nowIso;
         clearRerunMarkers(item);
         item.errorDetail = "触发后超 10 分钟 GitHub 未生成运行记录（已自动补发 1 次）";
-        state.latestRuns[item.jobId] = {
-          jobId: item.jobId,
-          status: "missed",
-          conclusion: null,
-          finishedAt: item.completedAt,
-          summary: item.errorDetail,
-        };
+        const existingMissed = state.latestRuns[item.jobId] as LatestRunSummaryWithAttempt | undefined;
+        if (shouldUpdateLatestRun(existingMissed, item.completedAt)) {
+          if (
+            existingMissed?.runSource === "scheduler" &&
+            typeof existingMissed.runId === "number" &&
+            Number.isSafeInteger(existingMissed.runId)
+          ) {
+            recordSchedulerClaim(state, existingMissed.runId, nowMs);
+          }
+          const missedLatest: LatestRunSummaryWithAttempt = {
+            jobId: item.jobId,
+            generation: item.generation,
+            status: "missed",
+            conclusion: null,
+            finishedAt: item.completedAt,
+            summary: item.errorDetail,
+            runSource: "scheduler",
+            repo: item.repo,
+            workflow: item.workflow,
+            ref: item.ref,
+          };
+          state.latestRuns[item.jobId] = missedLatest;
+        }
       }
-      return true;
+      return "updated";
     }
   } else {
     spendSubrequests(budget, 1);
@@ -1007,7 +1665,7 @@ async function pollSingleItem(
         ? "重跑后未在等待期内发现新运行尝试"
         : `查询运行状态失败且超过 ${item.timeoutMinutes} 分钟上限`;
     }
-    return true;
+    return "updated";
   }
 
   item.htmlUrl = run.html_url;
@@ -1016,27 +1674,44 @@ async function pollSingleItem(
   if (run.status !== "completed") {
     item.status = "running";
     if (batchTimedOut) {
+      if (!(await isTrackerStillConfiguredFresh(env, item, config))) {
+        recordSchedulerClaim(state, run.id, nowMs);
+        clearRerunMarkers(item);
+        return "retired";
+      }
       item.status = "timed_out";
       item.completedAt = nowIso;
       clearRerunMarkers(item);
       item.errorDetail = `运行超过 ${item.timeoutMinutes} 分钟仍未结束`;
-      const latest: LatestRunSummaryWithAttempt = {
-        jobId: item.jobId,
-        runId: run.id,
-        ...(runAttempt === undefined ? {} : { runAttempt }),
-        status: "timed_out",
-        conclusion: null,
-        finishedAt: item.completedAt,
-        htmlUrl: item.htmlUrl,
-        summary: item.errorDetail,
-        runSource: "scheduler",
-        repo: item.repo,
-        workflow: item.workflow,
-        ref: item.ref,
-      };
-      state.latestRuns[item.jobId] = latest;
+      const existingTimedOut = state.latestRuns[item.jobId] as LatestRunSummaryWithAttempt | undefined;
+      if (shouldUpdateLatestRun(existingTimedOut, item.completedAt, run.id, runAttempt)) {
+        if (
+          existingTimedOut?.runSource === "scheduler" &&
+          typeof existingTimedOut.runId === "number" &&
+          Number.isSafeInteger(existingTimedOut.runId) &&
+          existingTimedOut.runId !== run.id
+        ) {
+          recordSchedulerClaim(state, existingTimedOut.runId, nowMs);
+        }
+        const latest: LatestRunSummaryWithAttempt = {
+          jobId: item.jobId,
+          generation: item.generation,
+          runId: run.id,
+          ...(runAttempt === undefined ? {} : { runAttempt }),
+          status: "timed_out",
+          conclusion: null,
+          finishedAt: item.completedAt,
+          htmlUrl: item.htmlUrl,
+          summary: item.errorDetail,
+          runSource: "scheduler",
+          repo: item.repo,
+          workflow: item.workflow,
+          ref: item.ref,
+        };
+        state.latestRuns[item.jobId] = latest;
+      }
     }
-    return true;
+    return "updated";
   }
 
   const isRetriableFailure =
@@ -1058,7 +1733,7 @@ async function pollSingleItem(
 
     if (isStaleCompletedSnapshot && !visibilityExpired && !batchTimedOut) {
       item.status = "running";
-      return true;
+      return "updated";
     }
   }
 
@@ -1068,8 +1743,13 @@ async function pollSingleItem(
     !batchTimedOut &&
     !isStaleCompletedSnapshot
   ) {
+    if (!(await isTrackerStillConfiguredFresh(env, item, config))) {
+      recordSchedulerClaim(state, run.id, nowMs);
+      clearRerunMarkers(item);
+      return "retired";
+    }
     if (!canSpendSubrequests(budget, 1)) {
-      return true;
+      return "updated";
     }
     spendSubrequests(budget, 1);
     const rerunOutcome = await rerunFailedJobsDetailed({
@@ -1099,21 +1779,26 @@ async function pollSingleItem(
           rerunOutcome,
         }),
       );
-      return true;
+      return "updated";
     }
   }
 
   if (invocationCanFetchLogs(budget) && !canSpendSubrequests(budget, LOG_TAIL_FETCH_COST)) {
+    if (!(await isTrackerStillConfiguredFresh(env, item, config))) {
+      recordSchedulerClaim(state, run.id, nowMs);
+      clearRerunMarkers(item);
+      return "retired";
+    }
     // Persist confirmed completion so the next tick fetches logs directly without re-polling run status.
     item.pendingCompletion = {
       conclusion: run.conclusion,
       completedAt: run.updated_at,
       ...(runAttempt === undefined ? {} : { runAttempt }),
     };
-    return true;
+    return "updated";
   }
 
-  await finalizeCompletedItem({
+  const finalized = await finalizeCompletedItem({
     item,
     runId: run.id,
     conclusion: run.conclusion,
@@ -1121,11 +1806,12 @@ async function pollSingleItem(
     runAttempt,
     pat,
     env,
+    config,
     state,
     budget,
     regexBudget,
   });
-  return true;
+  return finalized === "retired" ? "retired" : "updated";
 }
 
 function parseTimestampOrNegInf(iso: string | undefined): number {
@@ -1183,7 +1869,7 @@ function hasOlderUnclaimedTracker(
   if (candidate.status !== "dispatched" || typeof candidate.runId === "number") {
     return false;
   }
-  const targetKey = trackerTargetKey(candidate);
+  const targetKey = jobTargetTupleKey(candidate);
   const candidateDispatchedMs = Date.parse(candidate.dispatchedAt);
   const candMs = Number.isFinite(candidateDispatchedMs) ? candidateDispatchedMs : Infinity;
 
@@ -1191,7 +1877,7 @@ function hasOlderUnclaimedTracker(
     for (const other of batch.items) {
       if (other === candidate) continue;
       if (other.status !== "dispatched" || typeof other.runId === "number") continue;
-      if (trackerTargetKey(other) !== targetKey) continue;
+      if (jobTargetTupleKey(other) !== targetKey) continue;
       const otherDispatchedMs = Date.parse(other.dispatchedAt);
       const othMs = Number.isFinite(otherDispatchedMs) ? otherDispatchedMs : Infinity;
       const otherOrder = itemOrderMap.get(other) ?? Infinity;
@@ -1235,10 +1921,18 @@ async function deliverOneSettledBatch(params: {
   }
 
   const batch = activeBatches[targetIdx]!;
+  const freshConfig = await loadHubConfig(params.env);
+  if (retireStaleItemsFromBatch(params.state, batch, freshConfig, params.nowMs)) {
+    changed = true;
+    if (batch.items.length === 0) {
+      activeBatches.splice(targetIdx, 1);
+      return { status: "progressed", completedBatches: 0, changed: true };
+    }
+  }
   const prevAttempts = batch.notifyAttempts ?? 0;
   const outcome = await tryDeliverSettledBatch({
     batch,
-    config: params.config,
+    config: freshConfig,
     env: params.env,
     nowMs: params.nowMs,
     budget: params.budget,
@@ -1424,28 +2118,48 @@ async function pollActiveBatchesRoundRobin(params: {
       const item = queue.items[queue.cursor]!;
       queue.cursor += 1;
 
-      const itemChanged = await pollSingleItem(
+      const pollOutcome = await pollSingleItem(
         item,
         queue.createdAtMs,
         params.env,
+        params.config,
         params.state,
         params.nowMs,
         params.budget,
         params.regexBudget,
         bypassMinAge,
       );
-      if (itemChanged) {
+      if (pollOutcome === "retired") {
+        queue.batch.items = queue.batch.items.filter((entry) => entry !== item);
+        delete queue.batch.pendingDigestChunks;
+        changed = true;
+        madeProgress = true;
+        if (queue.batch.items.length === 0) {
+          queue.removed = true;
+          removedBatches.add(queue.batch);
+          continue;
+        }
+      } else if (pollOutcome === "updated") {
         params.polledItems.add(item);
         queue.batch.lastPolledAt = nowIso;
         changed = true;
         madeProgress = true;
       }
 
-      if (queue.batch.items.every(isItemSettled)) {
+      if (queue.batch.items.length > 0 && queue.batch.items.every(isItemSettled)) {
+        const freshConfig = await loadHubConfig(params.env);
+        if (retireStaleItemsFromBatch(params.state, queue.batch, freshConfig, params.nowMs)) {
+          changed = true;
+          if (queue.batch.items.length === 0) {
+            queue.removed = true;
+            removedBatches.add(queue.batch);
+            continue;
+          }
+        }
         const prevAttempts = queue.batch.notifyAttempts ?? 0;
         const outcome = await tryDeliverSettledBatch({
           batch: queue.batch,
-          config: params.config,
+          config: freshConfig,
           env: params.env,
           nowMs: params.nowMs,
           budget: params.budget,
@@ -1471,48 +2185,6 @@ async function pollActiveBatchesRoundRobin(params: {
   return { completedBatches, changed };
 }
 
-async function saveSchedulerState(
-  env: AppEnv,
-  state: HubPersistedState,
-  nowMs: number,
-  initialLatestRuns: HubPersistedState["latestRuns"],
-): Promise<void> {
-  const current = await loadHubState(env);
-  for (const [jobId, persisted] of Object.entries(current.latestRuns) as Array<
-    [string, LatestRunSummaryWithAttempt]
-  >) {
-    const local = state.latestRuns[jobId] as LatestRunSummaryWithAttempt | undefined;
-    if (!local) {
-      state.latestRuns[jobId] = persisted;
-      continue;
-    }
-
-    const sameRun = typeof persisted.runId === "number" && persisted.runId === local.runId;
-    if (sameRun) {
-      const persistedAttempt = parseRunAttempt(persisted.runAttempt) ?? 0;
-      const localAttempt = parseRunAttempt(local.runAttempt) ?? 0;
-      if (persistedAttempt > localAttempt) {
-        state.latestRuns[jobId] = persisted;
-        continue;
-      }
-      if (persistedAttempt < localAttempt) continue;
-    }
-
-    const initial = initialLatestRuns[jobId];
-    if (local === initial ||
-        (parseTimestampOrNegInf(persisted.finishedAt) > parseTimestampOrNegInf(local.finishedAt) &&
-          JSON.stringify(persisted) !== JSON.stringify(initial))) {
-      state.latestRuns[jobId] = persisted;
-    } else if (sameRun && persisted.finishedAt === local.finishedAt &&
-        persisted.status === local.status && persisted.conclusion === local.conclusion &&
-        local.summary === undefined && persisted.summary !== undefined) {
-      state.latestRuns[jobId] = { ...local, summary: persisted.summary };
-    }
-  }
-  mergeRunObservations(state, current.firedMap);
-  await saveHubState(env, state, nowMs);
-}
-
 /**
  * Immediately polls any active batches when the user clicks `[🔄 刷新同步]`
  * in Telegram or Web UI so manual triggers settle without waiting for the 5-min cron.
@@ -1527,8 +2199,9 @@ export async function syncActiveBatchesNow(
     return { completedBatches: 0, activeRemaining: state.activeBatches.length };
   }
 
-  const initialLatestRuns = { ...state.latestRuns };
   const config = await loadHubConfig(env);
+  const baseline = snapshotSchedulerState(state);
+  const retiredChanged = retireStaleActiveBatchItems(state, config, nowMs);
   const budget = createSubrequestBudget(options?.subrequestLimit ?? MAX_SUBREQUESTS_PER_INVOCATION);
   const regexBudget = createRegexStepBudget(INVOCATION_REGEX_STEP_LIMIT);
   const polledItems = new Set<JobRunTrackerWithAttempt>();
@@ -1555,8 +2228,9 @@ export async function syncActiveBatchesNow(
     bypassMinAge: true,
   });
 
-  if (pendingDelivery.changed || pollRes.changed) {
-    await saveSchedulerState(env, state, nowMs, initialLatestRuns);
+  if (retiredChanged || pendingDelivery.changed || pollRes.changed) {
+    await reconcileStateWithFreshConfigBeforeSave(env, config, baseline, state, nowMs);
+    await saveHubState(env, state, nowMs);
   }
   return {
     completedBatches: pendingDelivery.completedBatches + pollRes.completedBatches,
@@ -1582,7 +2256,7 @@ export async function generateLiveDigestHtml(
     return "❌ 未配置 <code>GITHUB_PAT</code> Secret，无法拉取实时战报。";
   }
 
-  const enabledJobs = config.jobs.filter((j) => j.enabled !== false);
+  const enabledJobs = config.jobs.filter((j) => j.enabled !== false && !config.pendingCleanupJobIds?.includes(j.id));
   const items: JobRunTracker[] = [];
   const updates = new Map<string, LatestRunSummaryWithAttempt & { runId: number }>();
   const observations: Record<string, number> = {};
@@ -1596,7 +2270,8 @@ export async function generateLiveDigestHtml(
   const schedulerClaimedIds = collectSchedulerClaimedRunIds(state, nowMs);
 
   for (const job of enabledJobs) {
-    const cached = state.latestRuns[job.id] as LatestRunSummaryWithAttempt | undefined;
+    const previous = state.latestRuns[job.id] as LatestRunSummaryWithAttempt | undefined;
+    const cached = isLatestRunMatchingConfiguredJob(previous, job) ? previous : undefined;
     const jobRef = job.ref || "main";
     let run: GitHubWorkflowRun | null = null;
     let observedAt: string | undefined;
@@ -1698,6 +2373,7 @@ export async function generateLiveDigestHtml(
         const preservedObservedAt = earliestDigestObservation(state, run.id, observedAt);
         const nextLatest: LatestRunSummaryWithAttempt & { runId: number } = {
           jobId: job.id,
+          generation: job.generation,
           runId: run.id,
           ...(runAttempt === undefined ? {} : { runAttempt }),
           status: "completed",
@@ -1788,12 +2464,16 @@ export async function generateLiveDigestHtml(
   }
 
   if (updates.size > 0 || Object.keys(observations).length > 0) {
-    // A dispatch or poll can commit while the GitHub lookups are in flight.
-    const current = await loadHubState(env);
+    // A dispatch, poll, or job deletion/retarget can commit while the GitHub lookups are in flight.
+    const [current, freshConfig] = await Promise.all([loadHubState(env), loadHubConfig(env)]);
+    const freshById = configuredJobsById(freshConfig);
     const claimedIds = collectSchedulerClaimedRunIds(current, nowMs);
     let changed = mergeRunObservations(current, observations);
     for (const [jobId, latest] of updates) {
-      const cached = current.latestRuns[jobId] as LatestRunSummaryWithAttempt | undefined;
+      const freshJob = freshById.get(jobId);
+      if (!isLatestRunMatchingConfiguredJob(latest, freshJob)) continue;
+      const previous = current.latestRuns[jobId] as LatestRunSummaryWithAttempt | undefined;
+      const cached = isLatestRunMatchingConfiguredJob(previous, freshJob) ? previous : undefined;
       const cachedAttempt = parseRunAttempt(cached?.runAttempt) ?? 0;
       const nextAttempt = latest.runAttempt ?? 0;
       if (cached?.runId === latest.runId && cachedAttempt > nextAttempt) continue;
@@ -1916,7 +2596,7 @@ async function loadKeepAliveMeta(env: AppEnv): Promise<KeepAliveMeta> {
     Partial<KeepAliveMeta> & {
       pendingRescued?: unknown;
       pendingRescuedAttempts?: unknown;
-      deferredOverflow?: Array<[string, number]>;
+      deferredOverflow?: Array<[string, number, string?, string?, string?, number?]>;
     }
   >(KEEPALIVE_META_KV_KEY, "json");
   if (!raw || typeof raw !== "object") {
@@ -1989,9 +2669,17 @@ async function loadKeepAliveMeta(env: AppEnv): Promise<KeepAliveMeta> {
         Number.isFinite(entry.matchedMinuteMs) &&
         entry.matchedMinuteMs >= 0
       ) {
+        const repo = typeof entry.repo === "string" && entry.repo.trim() ? entry.repo.trim() : undefined;
+        const workflow =
+          typeof entry.workflow === "string" && entry.workflow.trim() ? entry.workflow.trim() : undefined;
+        const ref = typeof entry.ref === "string" && entry.ref.trim() ? normalizeJobRef(entry.ref) : undefined;
+        const generation = normalizeJobGeneration(entry.generation);
+        if (entry.generation !== undefined && generation === undefined) continue;
         deferredDispatches.push({
           jobId: entry.jobId,
           matchedMinuteMs: Math.floor(entry.matchedMinuteMs),
+          generation,
+          ...(repo && workflow ? { repo, workflow, ref: ref ?? "main" } : {}),
         });
       }
     }
@@ -2000,11 +2688,26 @@ async function loadKeepAliveMeta(env: AppEnv): Promise<KeepAliveMeta> {
   if (Array.isArray(raw.deferredOverflow)) {
     for (const entry of raw.deferredOverflow) {
       if (!Array.isArray(entry)) continue;
-      const [jobId, matchedMinuteMs] = entry;
-      if (typeof jobId === "string" && jobId.length > 0 &&
-          typeof matchedMinuteMs === "number" && Number.isSafeInteger(matchedMinuteMs) &&
-          matchedMinuteMs >= 0) {
-        deferredDispatches.push({ jobId, matchedMinuteMs });
+      const [jobId, matchedMinuteMs, rawRepo, rawWorkflow, rawRef, rawGeneration] = entry;
+      if (
+        typeof jobId === "string" &&
+        jobId.length > 0 &&
+        typeof matchedMinuteMs === "number" &&
+        Number.isSafeInteger(matchedMinuteMs) &&
+        matchedMinuteMs >= 0
+      ) {
+        const repo = typeof rawRepo === "string" && rawRepo.trim() ? rawRepo.trim() : undefined;
+        const workflow =
+          typeof rawWorkflow === "string" && rawWorkflow.trim() ? rawWorkflow.trim() : undefined;
+        const ref = typeof rawRef === "string" && rawRef.trim() ? normalizeJobRef(rawRef) : undefined;
+        const generation = normalizeJobGeneration(rawGeneration);
+        if (rawGeneration !== undefined && generation === undefined) continue;
+        deferredDispatches.push({
+          jobId,
+          matchedMinuteMs,
+          generation,
+          ...(repo && workflow ? { repo, workflow, ref: ref ?? "main" } : {}),
+        });
       }
     }
   }
@@ -2069,7 +2772,18 @@ async function saveKeepAliveMeta(
   }
   const deferredOverflow = meta.deferredDispatches
     .slice(MAX_DEFERRED_DISPATCHES)
-    .map(({ jobId, matchedMinuteMs }) => [jobId, matchedMinuteMs]);
+    .map((entry) =>
+      entry.repo && entry.workflow
+        ? [
+            entry.jobId,
+            entry.matchedMinuteMs,
+            entry.repo,
+            entry.workflow,
+            normalizeJobRef(entry.ref),
+            ...(entry.generation === undefined ? [] : [entry.generation]),
+          ]
+        : [entry.jobId, entry.matchedMinuteMs],
+    );
   const payload = {
     lastChecked: prunedLastChecked,
     sweepStateSaved: meta.sweepStateSaved,
@@ -2604,9 +3318,10 @@ export async function runKeepAliveSweep(
     // Commit keepalive metadata atomically first, then mirror sweep fields into hub:state.
     await saveKeepAliveMeta(env, meta, activeTargetKeys);
     if (sweep && (sweep.checkedCount > 0 || sweep.totalTargets === 0)) {
-      state.lastKeepAliveAt = meta.lastKeepAliveAt;
-      state.keepAliveCursor = meta.keepAliveCursor;
-      await saveHubState(env, state, nowMs);
+      const current = await loadHubState(env);
+      current.lastKeepAliveAt = meta.lastKeepAliveAt;
+      current.keepAliveCursor = meta.keepAliveCursor;
+      await saveHubState(env, current, nowMs);
     }
   }
 }
@@ -2620,10 +3335,25 @@ export interface ScheduledTickSummary {
   subrequestsUsed?: number;
 }
 
+function isOccurrenceMatchingConfiguredJob(occurrence: DeferredCronDispatch, job: JobConfig | undefined): boolean {
+  if (!job || occurrence.generation !== job.generation) return false;
+  if (!occurrence.repo || !occurrence.workflow) return job.generation === undefined;
+  return isSameJobTarget(job, { repo: occurrence.repo, workflow: occurrence.workflow, ref: occurrence.ref });
+}
+
 function deferredListEqual(a: DeferredCronDispatch[], b: DeferredCronDispatch[]): boolean {
   if (a.length !== b.length) return false;
   for (let i = 0; i < a.length; i++) {
-    if (a[i]!.jobId !== b[i]!.jobId || a[i]!.matchedMinuteMs !== b[i]!.matchedMinuteMs) {
+    const left = a[i]!;
+    const right = b[i]!;
+    if (
+      left.jobId !== right.jobId ||
+      left.matchedMinuteMs !== right.matchedMinuteMs ||
+      left.generation !== right.generation ||
+      (left.repo ?? "") !== (right.repo ?? "") ||
+      (left.workflow ?? "") !== (right.workflow ?? "") ||
+      (left.ref ?? "") !== (right.ref ?? "")
+    ) {
       return false;
     }
   }
@@ -2634,19 +3364,53 @@ function cronOccurrenceKey(jobId: string, matchedMinuteMs: number): string {
   return `${CRON_RECEIPT_PREFIX}${matchedMinuteMs}:${jobId}`;
 }
 
+function cronJournalDoneKey(batchId: string): string {
+  return `${CRON_JOURNAL_DONE_PREFIX}${batchId}`;
+}
+
+async function loadCronIntentItems(
+  env: AppEnv,
+  manifest: CronDispatchJournal | null,
+): Promise<CronDispatchJournal | null> {
+  if (!manifest || manifest.intentCount === undefined) return manifest;
+  const keys = cronIntentKeys(manifest.batch.batchId, manifest.intentCount);
+  const entries = await Promise.all(
+    keys.map((key) => env.STATE_KV.get<CronDispatchItemIntent>(key, "json")),
+  );
+  const items: JobRunTracker[] = [];
+  const occurrences: DeferredCronDispatch[] = [];
+  for (const entry of entries) {
+    if (!entry?.item || !entry.occurrence) continue;
+    items.push(entry.item);
+    occurrences.push(entry.occurrence);
+  }
+  return { ...manifest, batch: { ...manifest.batch, items }, occurrences };
+}
+
 function recordCronDispatch(state: HubPersistedState, occurrence: DeferredCronDispatch, nowMs: number): void {
   const { jobId, matchedMinuteMs } = occurrence;
   state.firedMap[cronOccurrenceKey(jobId, matchedMinuteMs)] = nowMs;
   state.firedMap[jobId] = Math.max(state.firedMap[jobId] ?? 0, matchedMinuteMs);
+  if (occurrence.generation !== undefined) {
+    state.firedJobGenerations = { ...state.firedJobGenerations, [jobId]: occurrence.generation };
+  }
 }
 
 function recoverCronDispatch(
   state: HubPersistedState,
+  config: HubConfig,
   journal: CronDispatchJournal | null,
   nowMs: number,
 ): boolean {
-  if (!journal || journal.batch.items.length !== journal.occurrences.length ||
-      Date.parse(journal.batch.createdAt) < nowMs - DEFERRED_DISPATCH_MAX_AGE_MS) {
+  if (
+    !journal ||
+    journal.batch.items.length !== journal.occurrences.length ||
+    Date.parse(journal.batch.createdAt) < nowMs - DEFERRED_DISPATCH_MAX_AGE_MS
+  ) {
+    return false;
+  }
+  const doneKey = cronJournalDoneKey(journal.batch.batchId);
+  if (state.firedMap[doneKey] !== undefined) {
     return false;
   }
   const items: JobRunTracker[] = [];
@@ -2655,11 +3419,22 @@ function recoverCronDispatch(
       continue;
     }
     const tracker = journal.batch.items[index]!;
+    const job = findConfiguredJob(config, occurrence.jobId);
+    if (
+      tracker.jobId !== occurrence.jobId ||
+      !isCurrentJobIdentity(job, tracker) ||
+      !isOccurrenceMatchingConfiguredJob(occurrence, job) ||
+      job.enabled === false ||
+      state.pausedJobs.includes(job.id)
+    ) {
+      continue;
+    }
     // A send interrupted after journaling uses the normal lookup and redelivery policy.
     items.push(tracker);
     recordCronDispatch(state, occurrence, Date.parse(journal.batch.createdAt));
   }
   if (items.length === 0) return false;
+  state.firedMap[doneKey] = nowMs;
   state.activeBatches.push({ ...journal.batch, items });
   return true;
 }
@@ -2688,8 +3463,9 @@ export async function runScheduledTick(
         const sendOutcome = await sendTelegramHtmlBudgeted(env, alertHtml, budget);
         // Throttle after any real Telegram attempt (including API errors), but not after budget deferral.
         if (sendOutcome === "sent" || sendOutcome === "failed") {
-          state.lastMissingPatAlertAt = new Date(nowMs).toISOString();
-          await saveHubState(env, state, nowMs);
+          const current = await loadHubState(env);
+          current.lastMissingPatAlertAt = new Date(nowMs).toISOString();
+          await saveHubState(env, current, nowMs);
           kvWritten = true;
         }
       }
@@ -2704,22 +3480,37 @@ export async function runScheduledTick(
     };
   }
 
-  const [config, state, keepAliveMeta, dispatchIntent, dispatchCheckpoint, rescueJournal] = await Promise.all([
-    loadHubConfig(env),
+  let config = await loadHubConfig(env);
+  if (config.pendingCleanupJobIds?.length) {
+    try {
+      await drainPendingJobCleanup(env, nowMs);
+    } catch (err) {
+      console.warn(JSON.stringify({
+        event: "job_cleanup_retry_failed",
+        error: err instanceof Error ? err.message : String(err),
+      }));
+    }
+    config = await loadHubConfig(env);
+  }
+
+  const [state, keepAliveMeta, dispatchIntent, dispatchCheckpoint, rescueJournal] = await Promise.all([
     loadHubState(env),
     loadKeepAliveMeta(env),
     env.STATE_KV.get<CronDispatchJournal>(CRON_DISPATCH_INTENT_KEY, "json"),
-    env.STATE_KV.get<CronDispatchJournal>(CRON_DISPATCH_JOURNAL_KEY, "json"),
+    env.STATE_KV.get<CronDispatchJournal>(CRON_DISPATCH_CHECKPOINT_KEY, "json"),
     env.STATE_KV.get<KeepAliveRescueJournal>(KEEPALIVE_RESCUE_JOURNAL_KEY, "json"),
   ]);
-  const initialLatestRuns = { ...state.latestRuns };
+  const baseline = snapshotSchedulerState(state);
+  const configuredById = configuredJobsById(config);
   const dispatchJournal = dispatchCheckpoint &&
     (!dispatchIntent || dispatchCheckpoint.batch.batchId === dispatchIntent.batch.batchId)
     ? dispatchCheckpoint
-    : dispatchIntent;
-  let dispatchIntentPending = dispatchIntent !== null;
-  let dispatchCheckpointPending = dispatchCheckpoint !== null;
-  const recoveredDispatch = recoverCronDispatch(state, dispatchJournal, nowMs);
+    : await loadCronIntentItems(env, dispatchIntent);
+  const intentManifests = dispatchIntent ? [dispatchIntent] : [];
+  let checkpointToClean = dispatchCheckpoint;
+  const retiredStaleReceipts = retireStaleCronReceipts(state, configuredById);
+  const recoveredDispatch = recoverCronDispatch(state, config, dispatchJournal, nowMs);
+  const retiredStaleItems = retireStaleActiveBatchItems(state, config, nowMs);
   const pendingRescueRecovery = rescueJournal &&
     rescueJournalCursor(keepAliveMeta, rescueJournal) < rescueJournal.targets.length
     ? rescueJournal
@@ -2730,13 +3521,16 @@ export async function runScheduledTick(
   const polledItems = new Set<JobRunTrackerWithAttempt>();
   const attemptedDeliveries = new Set<string>();
 
-  let stateDirty = recoveredDispatch;
+  let stateDirty = recoveredDispatch || retiredStaleItems || retiredStaleReceipts;
   let keepAliveMetaDirty = false;
   let keepAliveStateAdvanced = false;
   let completedBatches = 0;
 
   for (const [key, timestamp] of Object.entries(state.firedMap)) {
-    if (key.startsWith(CRON_RECEIPT_PREFIX) && timestamp < nowMs - DEFERRED_DISPATCH_MAX_AGE_MS) {
+    if (
+      (key.startsWith(CRON_RECEIPT_PREFIX) || key.startsWith(CRON_JOURNAL_DONE_PREFIX)) &&
+      timestamp < nowMs - DEFERRED_DISPATCH_MAX_AGE_MS
+    ) {
       delete state.firedMap[key];
       stateDirty = true;
     }
@@ -2765,7 +3559,7 @@ export async function runScheduledTick(
   const activeJobById = new Map<string, { job: JobConfig; configIdx: number }>();
   for (let idx = 0; idx < config.jobs.length; idx++) {
     const job = config.jobs[idx]!;
-    if (job.enabled === false || pausedSet.has(job.id)) continue;
+    if (!configuredById.has(job.id) || job.enabled === false || pausedSet.has(job.id)) continue;
     activeJobById.set(job.id, { job, configIdx: idx });
   }
 
@@ -2779,7 +3573,7 @@ export async function runScheduledTick(
   ];
   for (const deferred of deferredOccurrences) {
     const active = activeJobById.get(deferred.jobId);
-    if (!active) continue;
+    if (!active || !isOccurrenceMatchingConfiguredJob(deferred, active.job)) continue;
     if (deferred.matchedMinuteMs > nowMs || nowMs - deferred.matchedMinuteMs > DEFERRED_DISPATCH_MAX_AGE_MS) {
       continue;
     }
@@ -2802,12 +3596,7 @@ export async function runScheduledTick(
   }
 
   const windowStartMs = nowMs - CRON_LOOKBACK_WINDOW_MS;
-  for (let idx = 0; idx < config.jobs.length; idx++) {
-    const job = config.jobs[idx]!;
-    if (job.enabled === false || pausedSet.has(job.id)) {
-      continue;
-    }
-
+  for (const { job, configIdx } of activeJobById.values()) {
     const jobTz = job.timezone || defaultTz;
     const match = didCronFireInWindow(job.cron, jobTz, windowStartMs, nowMs);
     if (!match.fired || match.matchedEpochMinuteMs === null) {
@@ -2822,7 +3611,7 @@ export async function runScheduledTick(
       continue;
     }
     seenDueKeys.add(key);
-    dueJobs.push({ job, matchedMinuteMs: match.matchedEpochMinuteMs, configIdx: idx });
+    dueJobs.push({ job, matchedMinuteMs: match.matchedEpochMinuteMs, configIdx });
   }
   // Dispatch older deferred due minutes first so backlog drains chronologically.
   dueJobs.sort((a, b) => a.matchedMinuteMs - b.matchedMinuteMs || a.configIdx - b.configIdx);
@@ -2948,12 +3737,14 @@ export async function runScheduledTick(
       used: budget.used,
       limit: dispatchLimit,
     };
-    const occurrences = dueJobs.map(({ job, matchedMinuteMs }) => ({ jobId: job.id, matchedMinuteMs }));
-    const buildDispatchJournal = (batch: ActiveBatch) => ({
-      batch,
-      occurrences: occurrences.slice(0, batch.items.length),
-      deferredSuffix: occurrences.slice(batch.items.length),
-    });
+    const occurrences: DeferredCronDispatch[] = dueJobs.map(({ job, matchedMinuteMs }) => ({
+      jobId: job.id,
+      matchedMinuteMs,
+      generation: job.generation,
+      repo: job.repo,
+      workflow: job.workflow,
+      ref: normalizeJobRef(job.ref),
+    }));
     let dispatchRes: Awaited<ReturnType<typeof dispatchJobsIntoBatch>>;
     try {
       const labelTime = formatLocalDateTime(
@@ -2961,6 +3752,7 @@ export async function runScheduledTick(
         defaultTz,
       );
       dispatchRes = await dispatchJobsIntoBatch({
+        env,
         pat: env.GITHUB_PAT,
         jobs: dueJobs.map((d) => d.job),
         source: "cron",
@@ -2969,32 +3761,47 @@ export async function runScheduledTick(
         clockOffsetMs,
         budget: dispatchBudget,
         beforeDispatch: async (batch) => {
-          await env.STATE_KV.put(
-            CRON_DISPATCH_INTENT_KEY,
-            JSON.stringify(buildDispatchJournal(batch)),
-          );
-          dispatchIntentPending = true;
+          const manifest: CronDispatchJournal = {
+            batch: { ...batch, items: [] },
+            occurrences: [],
+            deferredSuffix: occurrences.slice(batch.items.length),
+            intentCount: batch.items.length,
+            reservedJobs: batch.items.map(({ jobId, generation }) => ({ jobId, generation })),
+          };
+          await env.STATE_KV.put(CRON_DISPATCH_INTENT_KEY, JSON.stringify(manifest));
+          intentManifests.push(manifest);
+        },
+        beforeItemDispatch: async (batchId, index, item) => {
+          const intent: CronDispatchItemIntent = { item, occurrence: occurrences[index]! };
+          await env.STATE_KV.put(cronItemIntentKey(batchId, index), JSON.stringify(intent), {
+            expirationTtl: DEFERRED_DISPATCH_MAX_AGE_MS / 1000,
+          });
         },
       });
     } finally {
       budget.used = dispatchBudget.used;
     }
 
-    const checkpoint = buildDispatchJournal(dispatchRes.batch);
-    const dispatchedCount = checkpoint.occurrences.length;
-    const nextDeferred = checkpoint.deferredSuffix;
+    const deferredStart = dueJobs.length - dispatchRes.deferredJobs.length;
+    const attemptedOccurrences = dispatchRes.attemptedIndices.map((index) => occurrences[index]!);
+    const nextDeferred = occurrences.slice(deferredStart);
     const deferredChanged = !deferredListEqual(nextDeferred, keepAliveMeta.deferredDispatches);
 
-    if (dispatchedCount > 0 || deferredChanged) {
+    if (attemptedOccurrences.length > 0 || deferredChanged) {
       // A deferral-only checkpoint can share the existing batch ID while its receipts are pending.
-      const journal = dispatchedCount === 0 && dispatchJournal
-        ? { ...dispatchJournal, deferredSuffix: nextDeferred }
-        : checkpoint;
-      await env.STATE_KV.put(CRON_DISPATCH_JOURNAL_KEY, JSON.stringify(journal));
-      dispatchCheckpointPending = true;
+      const journal: CronDispatchJournal =
+        attemptedOccurrences.length === 0 && dispatchJournal
+          ? { ...dispatchJournal, deferredSuffix: nextDeferred }
+          : {
+              batch: dispatchRes.batch,
+              occurrences: attemptedOccurrences,
+              deferredSuffix: nextDeferred,
+            };
+      await env.STATE_KV.put(CRON_DISPATCH_CHECKPOINT_KEY, JSON.stringify(journal));
+      checkpointToClean = journal;
     }
 
-    for (const occurrence of checkpoint.occurrences) {
+    for (const occurrence of attemptedOccurrences) {
       recordCronDispatch(state, occurrence, nowMs);
       dispatchedJobIds.push(occurrence.jobId);
     }
@@ -3004,7 +3811,17 @@ export async function runScheduledTick(
       keepAliveMetaDirty = true;
     }
 
-    if (dispatchedCount > 0) {
+    if (deferredStart > 0) {
+      state.firedMap[cronJournalDoneKey(dispatchRes.batch.batchId)] = nowMs;
+      stateDirty = true;
+    }
+    if (dispatchRes.batch.items.length > 0) {
+      for (const item of dispatchRes.batch.items) {
+        if (item.status === "dispatch_failed") {
+          const recordedAt = item.completedAt || item.dispatchedAt || new Date(nowMs).toISOString();
+          recordDispatchFailureLatestRun(state, config, item, recordedAt, nowMs);
+        }
+      }
       state.activeBatches.push(dispatchRes.batch);
       stateDirty = true;
       console.log(
@@ -3121,13 +3938,18 @@ export async function runScheduledTick(
     keepAliveMetaDirty = true;
   }
 
-  const activeTargetKeys = new Set(
-    keepAliveTargets.map((t) => keepAliveTargetKey(t.repo, t.workflow)),
-  );
   // Dispatch intents precede dequeues. State commits the trackers and occurrence receipts together.
   // Keepalive commits sweep progress, rescue reconciliation, and the outbox in one record.
   let keepAliveMetaSaved = !keepAliveMetaDirty;
   if (keepAliveMetaDirty) {
+    const freshConfig = await loadHubConfig(env);
+    const freshById = configuredJobsById(freshConfig);
+    keepAliveMeta.deferredDispatches = keepAliveMeta.deferredDispatches.filter((entry) =>
+      isOccurrenceMatchingConfiguredJob(entry, freshById.get(entry.jobId)),
+    );
+    const activeTargetKeys = new Set(
+      collectKeepAliveTargets(freshConfig).map((target) => keepAliveTargetKey(target.repo, target.workflow)),
+    );
     try {
       await saveKeepAliveMeta(env, keepAliveMeta, activeTargetKeys);
       keepAliveMetaSaved = true;
@@ -3148,14 +3970,30 @@ export async function runScheduledTick(
   }
 
   if (stateDirty) {
-    await saveSchedulerState(env, state, nowMs, initialLatestRuns);
+    await reconcileStateWithFreshConfigBeforeSave(env, config, baseline, state, nowMs);
+    await saveHubState(env, state, nowMs);
   }
 
-  if (keepAliveMetaSaved) {
+  if (keepAliveMetaSaved && typeof env.STATE_KV.delete === "function") {
     try {
-      // Keep the checkpoint available if cleanup stops after deleting the intent.
-      if (dispatchIntentPending) await env.STATE_KV.delete(CRON_DISPATCH_INTENT_KEY);
-      if (dispatchCheckpointPending) await env.STATE_KV.delete(CRON_DISPATCH_JOURNAL_KEY);
+      const lastManifest = intentManifests.at(-1);
+      if (lastManifest) {
+        for (const manifest of intentManifests) {
+          for (const key of cronIntentKeys(manifest.batch.batchId, manifest.intentCount)) {
+            await env.STATE_KV.delete(key);
+          }
+        }
+        const current = await env.STATE_KV.get<CronDispatchJournal>(CRON_DISPATCH_INTENT_KEY, "json");
+        if (current?.batch.batchId === lastManifest.batch.batchId) {
+          await env.STATE_KV.delete(CRON_DISPATCH_INTENT_KEY);
+        }
+      }
+      if (checkpointToClean) {
+        const current = await env.STATE_KV.get<CronDispatchJournal>(CRON_DISPATCH_CHECKPOINT_KEY, "json");
+        if (current?.batch.batchId === checkpointToClean.batch.batchId) {
+          await env.STATE_KV.delete(CRON_DISPATCH_CHECKPOINT_KEY);
+        }
+      }
     } catch (err) {
       console.warn(
         JSON.stringify({

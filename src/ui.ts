@@ -526,12 +526,16 @@ export function renderWebAppHtml(): string {
     let lastScannedCandidates = [];
     let lastScanNextPage = null;
 
+    function candidateKey(c) {
+      return String(c && c.repo || "").trim().toLowerCase() + "#" + String(c && c.workflowFile || "").trim();
+    }
+
     function renderCandidateChecklistHtml(candidates, prefix, preserveCheckedKeys) {
       if (!candidates || candidates.length === 0) {
         return '<div style="padding:14px 4px;color:var(--muted);font-size:13px;">未扫描到包含 <code>.github/workflows/*.yml</code> 的仓库（可稍后去精选签到广场 Fork 模板）。</div>';
       }
       return candidates.map((c, idx) => {
-        const key = c.repo + "#" + c.workflowFile;
+        const key = candidateKey(c);
         const isChecked = preserveCheckedKeys
           ? preserveCheckedKeys.has(key)
           : (!c.alreadyManaged && !c.likelyCi);
@@ -560,14 +564,19 @@ export function renderWebAppHtml(): string {
         const prevChecked = new Set();
         document.querySelectorAll("." + prefix + "-chk:checked").forEach(el => {
           const c = lastScannedCandidates[Number(el.getAttribute("data-idx"))];
-          if (c) prevChecked.add(c.repo + "#" + c.workflowFile);
+          if (c) prevChecked.add(candidateKey(c));
         });
-        const existingKeys = new Set(lastScannedCandidates.map(c => c.repo + "#" + c.workflowFile));
+        const existingKeys = new Set(lastScannedCandidates.map(candidateKey));
         const res = await apiFetch("/api/discover?page=" + lastScanNextPage + "&perPage=15");
-        const added = (res.candidates || []).filter(c => !existingKeys.has(c.repo + "#" + c.workflowFile));
+        const added = (res.candidates || []).filter(c => {
+          const key = candidateKey(c);
+          if (existingKeys.has(key)) return false;
+          existingKeys.add(key);
+          return true;
+        });
         for (const c of added) {
           lastScannedCandidates.push(c);
-          if (!c.alreadyManaged && !c.likelyCi) prevChecked.add(c.repo + "#" + c.workflowFile);
+          if (!c.alreadyManaged && !c.likelyCi) prevChecked.add(candidateKey(c));
         }
         lastScanNextPage = res.hasMore ? res.nextPage : null;
         const listEl = document.getElementById(listId);
@@ -590,9 +599,13 @@ export function renderWebAppHtml(): string {
     function buildJobsPayloadFromChecked(checkboxClass, cron) {
       const boxes = Array.from(document.querySelectorAll("." + checkboxClass + ":checked"));
       const usedIds = new Set();
+      const seenTargets = new Set();
       return boxes.map(box => {
         const c = lastScannedCandidates[Number(box.getAttribute("data-idx"))];
         if (!c) return null;
+        const targetKey = candidateKey(c);
+        if (seenTargets.has(targetKey)) return null;
+        seenTargets.add(targetKey);
         const repoBase = c.repo.split("/")[1] || "job";
         let baseId = repoBase.toLowerCase().replace(/-(?:daily-)?checkin$/i, "").replace(/[^a-z0-9-]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 18) || "job";
         let id = baseId;
@@ -845,7 +858,46 @@ export function renderWebAppHtml(): string {
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify(jobId ? { jobId } : {}),
         });
-        showToast("✅ 已触发 " + res.batch.items.length + " 个任务！");
+        const items = (res.batch && Array.isArray(res.batch.items)) ? res.batch.items : [];
+        const accepted = typeof res.accepted === "number"
+          ? res.accepted
+          : items.filter(i => i.status !== "dispatch_failed").length;
+        const indeterminate = typeof res.indeterminate === "number" ? res.indeterminate : 0;
+        const failed = typeof res.failed === "number"
+          ? res.failed
+          : items.filter(i => i.status === "dispatch_failed").length;
+        const unattempted = typeof res.unattempted === "number"
+          ? res.unattempted
+          : (typeof res.deferred === "number"
+            ? res.deferred
+            : (typeof res.deferredCount === "number" ? res.deferredCount : 0));
+        const unattemptedIds = Array.isArray(res.unattemptedJobIds) ? res.unattemptedJobIds : [];
+        const skippedIds = Array.isArray(res.skippedJobIds) ? res.skippedJobIds : [];
+        const skipped = typeof res.skipped === "number" ? res.skipped : skippedIds.length;
+        const parts = [];
+        if (accepted > 0) parts.push("已受理 " + accepted + " 个");
+        if (indeterminate > 0) parts.push("待确认 " + indeterminate + " 个");
+        if (failed > 0) parts.push("失败 " + failed + " 个");
+        if (skipped > 0) {
+          const preview = skippedIds.slice(0, 5).join(", ");
+          const more = skippedIds.length > 5 ? " 等" : "";
+          parts.push("因配置变更跳过 " + skipped + " 个" + (preview ? "（" + preview + more + "）" : ""));
+        }
+        if (unattempted > 0) {
+          const preview = unattemptedIds.slice(0, 5).join(", ");
+          const more = unattemptedIds.length > 5 ? " 等" : "";
+          parts.push(
+            "未尝试 " + unattempted + " 个（超单次上限，需手动重试" +
+            (preview ? "：" + preview + more : "") + "）"
+          );
+        }
+        if (accepted === 0 && indeterminate === 0 && failed > 0) {
+          showToast("❌ 触发失败：" + parts.join("，"));
+        } else if (indeterminate > 0 || failed > 0 || unattempted > 0 || skipped > 0) {
+          showToast("⚠️ 触发结果：" + parts.join("，"));
+        } else {
+          showToast("✅ 已触发 " + accepted + " 个任务！");
+        }
         loadDashboard(false);
       } catch (e) { showToast("❌ " + e.message); }
     }
@@ -1095,13 +1147,14 @@ export function renderWebAppHtml(): string {
           switchTab("dash");
           return showToast("请先输入 TRIGGER_SECRET 解锁后再保存");
         }
-        await apiFetch("/api/jobs", {
+        const res = await apiFetch("/api/jobs", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify(payload),
         });
         closeModal("jobModal");
-        showToast("✅ 已成功纳管：" + payload.name);
+        const assignedNote = res.jobId && res.jobId !== payload.id ? "（ID: " + res.jobId + "）" : "";
+        showToast("✅ 已成功纳管：" + (payload.name || res.jobId || payload.id) + assignedNote);
         switchTab("dash");
       } catch (e) { showToast("❌ " + e.message); }
     }

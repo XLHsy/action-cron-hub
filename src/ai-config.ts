@@ -1,16 +1,23 @@
 import { RECOMMENDED_ACTIONS } from "./catalog";
 import {
+  allocateCollisionSafeJobId,
   areNormalizedJobsEquivalentWithoutId,
-  DYNAMIC_JOBS_KV_KEY,
+  isSameJobTarget,
   loadHubConfig,
   loadHubConfigSnapshot,
   loadHubState,
+  MAX_JOB_ID_LENGTH,
   normalizeAndValidateConfig,
   normalizeSingleJob,
   saveHubState,
 } from "./config";
 import { parseCronExpression, validateTimeZone } from "./cron";
 import { parseRepoSlug } from "./github";
+import {
+  cleanupJobRuntimeState,
+  drainPendingJobCleanup,
+  persistManagedConfig,
+} from "./job-store";
 import type { AiConfigAction, AiConfigPlan, AppEnv, HubConfig, JobConfig, JobConfigInput } from "./types";
 
 export const MAX_AI_PROMPT_CHARS = 4096, AI_PLAN_KV_PREFIX = "ai:plan:", AI_DONE_KV_PREFIX = "ai:done:";
@@ -338,7 +345,7 @@ function validateActionsSet(actions: AiConfigAction[], defaultTz: string, requir
         const [o, r, extra] = j.repo.trim().split("/");
         if (!o || !r || extra !== undefined || !isValidGitHubSlugFormat(o, r) || /^\d+$/.test(o)) throw new Error("Invalid repo slug");
         parseNewCron(j.cron);
-        normalizeSingleJob(j, defaultTz, true);
+        normalizeSingleJob({ ...j, id: j.id.trim().slice(0, MAX_JOB_ID_LENGTH) }, defaultTz, true);
         validateUpsertExpected(a);
       } else if (a.type === "update_cron") {
         if (typeof a.jobId !== "string" || !a.jobId.trim() || typeof a.newCron !== "string") throw new Error("Invalid update_cron");
@@ -1304,6 +1311,12 @@ function matchesUpsertPrevious(current: JobConfig, action: UpsertAction, previou
   });
 }
 
+function fingerprintManagedAiConfig(plan: AiConfigPlan, config: HubConfig) {
+  const snapshot = { ...config };
+  delete snapshot.pendingCleanupJobIds;
+  return fingerprintConfigWrite(plan, snapshot);
+}
+
 export async function applyAiConfigPlan(
   env: AppEnv,
   plan: AiConfigPlan,
@@ -1335,7 +1348,9 @@ export async function applyAiConfigPlan(
   plan = { ...plan, actions: plan.actions.map((a) => (a.type === "upsert_job" ? a : { ...a, jobId: a.jobId.trim() })) };
   const hasBoundUpsert = plan.actions.some((a) => a.type === "upsert_job" && a.expected !== undefined);
   const recoveringConfigWrite = hasBoundUpsert && typeof aiApplyFingerprint === "string" &&
-    aiApplyFingerprint === await fingerprintConfigWrite(plan, currentConfig);
+    (aiApplyFingerprint === await fingerprintManagedAiConfig(plan, currentConfig) ||
+      (currentConfig.pendingCleanupJobIds !== undefined &&
+        aiApplyFingerprint === await fingerprintConfigWrite(plan, currentConfig)));
   for (const act of plan.actions) {
     let finalId = act.type === "upsert_job" ? "" : act.jobId;
     if (act.type === "upsert_job") {
@@ -1357,9 +1372,7 @@ export async function applyAiConfigPlan(
       if (canonical.length > 1 && !canonHit) throw new AiPlanConflictError(`工作流 "${key}" 匹配多个任务，请指定任务 ID`);
       if (canonHit) finalId = canonHit.id;
       else {
-        const baseId = act.job.id.trim().slice(0, 60);
-        finalId = baseId;
-        if (reservedIds.has(finalId)) { let n = 2; do { const s = `-${n++}`; finalId = `${baseId.slice(0, Math.max(1, 60 - s.length))}${s}`; } while (reservedIds.has(finalId)); }
+        finalId = allocateCollisionSafeJobId(act.job.id.trim(), reservedIds, MAX_JOB_ID_LENGTH);
         reservedIds.add(finalId);
       }
       resolvedIds.set(act, finalId);
@@ -1390,16 +1403,8 @@ export async function applyAiConfigPlan(
         jobs[idx] = { ...jobs[idx]!, cron: act.newCron };
         appliedCount += 1;
       }
-    } else if (act.type === "pause_job") {
+    } else if (act.type === "pause_job" || act.type === "resume_job") {
       if (!jobs.some((j) => j.id === act.jobId)) throw new AiPlanConflictError(`任务 "${act.jobId}" 不存在或已被删除`);
-      if (pausedSet.has(act.jobId)) continue;
-      pausedSet.add(act.jobId);
-      appliedCount += 1;
-    } else if (act.type === "resume_job") {
-      if (!jobs.some((j) => j.id === act.jobId)) throw new AiPlanConflictError(`任务 "${act.jobId}" 不存在或已被删除`);
-      if (!pausedSet.has(act.jobId)) continue;
-      pausedSet.delete(act.jobId);
-      appliedCount += 1;
     } else if (act.type === "remove_job") {
       if (!jobs.some((j) => j.id === act.jobId) && !pausedSet.has(act.jobId)) continue;
       jobs = jobs.filter((j) => j.id !== act.jobId);
@@ -1413,20 +1418,76 @@ export async function applyAiConfigPlan(
     env.DEFAULT_TIMEZONE || "Asia/Shanghai",
   );
   const configChanged = JSON.stringify(nextConfig) !== JSON.stringify(currentConfig);
-  const prevPaused = new Set(state.pausedJobs), pausedChanged = pausedSet.size !== prevPaused.size || Array.from(pausedSet).some((id) => !prevPaused.has(id));
-  if (configChanged) {
-    // Keep proof of the config write in the same KV value as the applied changes.
-    const persisted = hasBoundUpsert
-      ? { ...nextConfig, aiApplyFingerprint: await fingerprintConfigWrite(plan, nextConfig) }
-      : nextConfig;
-    await env.STATE_KV.put(DYNAMIC_JOBS_KV_KEY, JSON.stringify(persisted, null, 2));
+  const cleanupIds = new Set<string>();
+  for (const act of plan.actions) {
+    if (act.type === "remove_job") {
+      cleanupIds.add(act.jobId);
+    } else if (act.type === "upsert_job" && recoveringConfigWrite) {
+      const finalId = resolvedIds.get(act);
+      const finalJob = finalId ? nextConfig.jobs.find((j) => j.id === finalId) : undefined;
+      if (finalId && finalJob && finalJob.generation === undefined &&
+          act.expected?.mode === "update" && act.expected.previous) {
+        const prevTarget = {
+          repo: act.expected.previous.repo ?? finalJob.repo,
+          workflow: act.expected.previous.workflow ?? finalJob.workflow,
+          ref: act.expected.previous.ref ?? finalJob.ref,
+        };
+        if (!isSameJobTarget(prevTarget, finalJob)) {
+          cleanupIds.add(finalId);
+        }
+      }
+    }
   }
-  if (pausedChanged) {
-    state.pausedJobs = Array.from(pausedSet);
-    await saveHubState(env, state);
+  let config = currentConfig;
+  let cleanupAppliedCount = 0;
+  if (configChanged) {
+    config = await persistManagedConfig(env, currentConfig, nextConfig, {
+      cleanupJobIds: cleanupIds,
+      nowMs,
+      ...(hasBoundUpsert ? { fingerprint: (value: HubConfig) => fingerprintManagedAiConfig(plan, value) } : {}),
+    });
+  } else {
+    if (currentConfig.pendingCleanupJobIds?.length) {
+      const drained = await drainPendingJobCleanup(env, nowMs);
+      for (const id of currentConfig.pendingCleanupJobIds) {
+        if (cleanupIds.delete(id) && drained) cleanupAppliedCount += 1;
+      }
+      config = await loadHubConfig(env);
+    }
+    if (cleanupIds.size > 0) {
+      const result = await cleanupJobRuntimeState(env, cleanupIds, nowMs);
+      if (result.journalChanged || result.keepAliveChanged || result.stateChanged) {
+        cleanupAppliedCount += cleanupIds.size;
+      }
+    }
+  }
+
+  let pausedChanged = false;
+  const pauseActions = plan.actions.filter((act) => act.type === "pause_job" || act.type === "resume_job");
+  if (pauseActions.length > 0) {
+    const latestState = await loadHubState(env);
+    const nextPaused = new Set(latestState.pausedJobs);
+    for (const act of pauseActions) {
+      if (act.type === "pause_job" && !nextPaused.has(act.jobId)) {
+        nextPaused.add(act.jobId);
+      } else if (act.type === "resume_job" && nextPaused.delete(act.jobId)) {
+        // The pause was removed.
+      } else {
+        continue;
+      }
+      pausedChanged = true;
+      appliedCount += 1;
+    }
+    if (pausedChanged) {
+      latestState.pausedJobs = Array.from(nextPaused);
+      await saveHubState(env, latestState, nowMs);
+    }
   }
   await env.STATE_KV.put(receiptKey, JSON.stringify({ status: "applied", atMs: Date.now() }), { expirationTtl: AI_DONE_TTL_SECONDS });
 
-  if (!configChanged && !pausedChanged) return { appliedCount: 0, alreadyApplied: true, config: currentConfig };
-  return { appliedCount, alreadyApplied: false, config: configChanged ? nextConfig : currentConfig };
+  if (!configChanged && !pausedChanged && cleanupAppliedCount === 0 && appliedCount === 0) {
+    return { appliedCount: 0, alreadyApplied: true, config };
+  }
+  const effectiveApplied = appliedCount > 0 ? appliedCount : cleanupAppliedCount;
+  return { appliedCount: effectiveApplied, alreadyApplied: false, config };
 }

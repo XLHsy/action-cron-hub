@@ -25,12 +25,18 @@ export interface JobConfig {
   extractRegex?: string;
   /** Static enable switch in config (defaults to `true`). */
   enabled?: boolean;
+  /** Identifies a job across edits that preserve its dispatch target. */
+  generation?: number;
 }
 
 export interface HubConfig {
   title?: string;
   timezone?: string;
   jobs: JobConfig[];
+  /** Last allocated job generation, retained when jobs are removed. */
+  jobGenerationCounter?: number;
+  /** Removed or retargeted jobs whose runtime cleanup must be confirmed. */
+  pendingCleanupJobIds?: string[];
 }
 
 export type RunTrackerStatus =
@@ -54,6 +60,7 @@ export type GitHubRunConclusion =
 
 export interface JobRunTracker {
   jobId: string;
+  generation?: number;
   jobName: string;
   repo: string;
   workflow: string;
@@ -83,8 +90,33 @@ export interface ActiveBatch {
   items: JobRunTracker[];
 }
 
+export interface DeferredCronDispatch {
+  jobId: string;
+  matchedMinuteMs: number;
+  generation?: number;
+  repo?: string;
+  workflow?: string;
+  ref?: string;
+}
+
+export interface CronDispatchJournal {
+  batch: ActiveBatch;
+  occurrences: DeferredCronDispatch[];
+  deferredSuffix?: DeferredCronDispatch[];
+  /** Number of slots reserved by an intent manifest. Each dispatch writes its own slot. */
+  intentCount?: number;
+  /** Job identities for reserved slots, including slots the writer has yet to persist. */
+  reservedJobs?: Array<Pick<DeferredCronDispatch, "jobId" | "generation">>;
+}
+
+export interface CronDispatchItemIntent {
+  item: JobRunTracker;
+  occurrence: DeferredCronDispatch;
+}
+
 export interface LatestRunSummary {
   jobId: string;
+  generation?: number;
   runId?: number;
   status: RunTrackerStatus;
   conclusion: GitHubRunConclusion;
@@ -97,8 +129,12 @@ export interface LatestRunSummary {
 export interface HubPersistedState {
   /** Maps `jobId` -> last matched UTC minute epoch (ms) to prevent duplicate triggers. */
   firedMap: Record<string, number>;
+  /** Generation associated with each job's fire marker and cron receipts. */
+  firedJobGenerations?: Record<string, number>;
   /** Job IDs paused dynamically via Telegram `/pause <id>` or Web UI. */
   pausedJobs: string[];
+  /** Generation of each pause on a managed job. Legacy pauses may have no entry. */
+  pausedJobGenerations?: Record<string, number>;
   /** Currently tracked workflow batches awaiting completion & digest notification. */
   activeBatches: ActiveBatch[];
   /** Latest completed run snapshot per job ID for instant `/status` & `/digest` rendering. */
@@ -230,6 +266,7 @@ export interface GitHubWorkflowRun {
   created_at: string;
   updated_at: string;
   run_started_at?: string;
+  run_attempt?: number;
 }
 
 export interface GitHubWorkflowJob {
