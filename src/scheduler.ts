@@ -2,29 +2,37 @@ import { loadHubConfig, loadHubState, saveHubState } from "./config";
 import { didCronFireInWindow, formatLocalDateTime } from "./cron";
 import {
   dispatchWorkflow,
+  dispatchWorkflowDetailed,
   ensureWorkflowActive,
-  fetchRunLogTail,
+  fetchRunLogTailDetailed,
   findMatchingWorkflowRun,
   getLatestWorkflowRun,
+  getRunAttempt,
   getWorkflowRun,
-  rerunFailedJobs,
+  parseRunAttempt,
+  rerunFailedJobsDetailed,
 } from "./github";
+import { createRegexStepBudget, type RegexStepBudget } from "./safe-regex";
 import { escapeHtml, formatBatchDigestHtml, sendTelegramHtml } from "./telegram";
 import type {
   ActiveBatch,
   AppEnv,
+  GitHubWorkflowRun,
   HubConfig,
   HubPersistedState,
   JobConfig,
   JobRunTracker,
+  LatestRunSummary,
 } from "./types";
 
 const CRON_LOOKBACK_WINDOW_MS = 6 * 60_000;
 const MIN_AGE_BEFORE_POLL_MS = 15_000;
+const RERUN_VISIBILITY_TIMEOUT_MS = 3 * 60_000;
 const REDELIVER_AFTER_MS = 3 * 60_000;
 const MISSED_GIVE_UP_AFTER_MS = 10 * 60_000;
 const KEEPALIVE_INTERVAL_MS = 7 * 24 * 3600_000;
 const MISSING_PAT_ALERT_INTERVAL_MS = 24 * 3600_000;
+const LOG_STREAM_CAPPED_SUMMARY_NOTICE = "⚠️ 日志超限截断（非完整末尾）";
 /**
  * Hard per-invocation external `fetch` ceiling (leaves 10-subrequest headroom below
  * Cloudflare Workers Free plan's 50-subrequest limit for Telegram notifications).
@@ -32,8 +40,36 @@ const MISSING_PAT_ALERT_INTERVAL_MS = 24 * 3600_000;
 export const MAX_SUBREQUESTS_PER_INVOCATION = 40;
 /** Max unique workflows inspected in a single keepalive batch (<= 15 * 2 = 30 fetches). */
 export const KEEPALIVE_BATCH_SIZE = 15;
-/** Worst-case external `fetch` count inside `fetchRunLogTail` (jobs + redirect + blob). */
+/** Worst-case external `fetch` count inside `fetchRunLogTail` (jobs + redirect + blob, all manual-redirect). */
 const LOG_TAIL_FETCH_COST = 3;
+const INVOCATION_REGEX_STEP_LIMIT = 150_000;
+
+type JobRunTrackerWithAttempt = JobRunTracker & {
+  rerunAt?: string;
+  rerunFromAttempt?: number;
+  highestObservedAttempt?: number;
+  redelivered?: boolean;
+};
+
+type LatestRunSummaryWithAttempt = LatestRunSummary & { runAttempt?: number };
+
+function clearRerunMarkers(item: JobRunTrackerWithAttempt): void {
+  delete item.rerunAt;
+  delete item.rerunFromAttempt;
+  delete item.highestObservedAttempt;
+}
+
+function shouldKeepCachedAttempt(
+  cached: LatestRunSummaryWithAttempt | undefined,
+  run: GitHubWorkflowRun,
+  runAttempt: number | undefined,
+): boolean {
+  if (cached?.runId !== run.id || cached.status !== "completed") {
+    return false;
+  }
+  const cachedAttempt = parseRunAttempt(cached.runAttempt);
+  return cachedAttempt !== undefined && (runAttempt === undefined || runAttempt < cachedAttempt);
+}
 
 export interface SubrequestBudget {
   used: number;
@@ -63,6 +99,26 @@ function isItemSettled(item: JobRunTracker): boolean {
   );
 }
 
+/**
+ * GitHub preserves the run ID across attempts and can report the same completion
+ * timestamp for consecutive attempts. Use the attempt number when available.
+ */
+function isSameCompletedAttempt(
+  cached: LatestRunSummaryWithAttempt | undefined,
+  run: GitHubWorkflowRun,
+  runAttempt: number | undefined,
+): cached is LatestRunSummaryWithAttempt {
+  return Boolean(
+    cached &&
+      run.status === "completed" &&
+      cached.status === "completed" &&
+      cached.runId === run.id &&
+      cached.runAttempt === runAttempt &&
+      (runAttempt !== undefined || cached.finishedAt === run.updated_at) &&
+      cached.conclusion === run.conclusion,
+  );
+}
+
 /** Run IDs already attributed to any tracked item, so one run is never matched twice. */
 function collectClaimedRunIds(state: HubPersistedState): Set<number> {
   const ids = new Set<number>();
@@ -83,6 +139,7 @@ async function dispatchJobsIntoBatch(params: {
   budget: SubrequestBudget;
   extraInputs?: Record<string, string>;
 }): Promise<{ batch: ActiveBatch; dispatchedJobIds: string[]; deferredJobs: JobConfig[] }> {
+  const batchDispatchStartedAtMs = Date.now();
   const nowIso = new Date(params.nowMs).toISOString();
   const items: JobRunTracker[] = [];
   const dispatchedJobIds: string[] = [];
@@ -103,51 +160,36 @@ async function dispatchJobsIntoBatch(params: {
 
     const ref = job.ref || "main";
     dispatchedJobIds.push(job.id);
-    try {
-      const res = await dispatchWorkflow({
-        pat: params.pat,
-        repo: job.repo,
-        workflow: job.workflow,
-        ref,
-        inputs: mergedInputs,
-      });
+    // Use the scheduler's clock and include elapsed time from earlier requests in this batch.
+    const dispatchStartedAt = new Date(
+      params.nowMs + Math.max(0, Date.now() - batchDispatchStartedAtMs),
+    ).toISOString();
+    const outcome = await dispatchWorkflowDetailed({
+      pat: params.pat,
+      repo: job.repo,
+      workflow: job.workflow,
+      ref,
+      inputs: mergedInputs,
+    });
+    const rejection = typeof outcome === "object" ? outcome : undefined;
 
-      items.push({
-        jobId: job.id,
-        jobName: job.name,
-        repo: job.repo,
-        workflow: job.workflow,
-        ref,
-        inputs: mergedInputs,
-        extractRegex: job.extractRegex,
-        dispatchedAt: nowIso,
-        status: res.ok ? "dispatched" : "dispatch_failed",
-        conclusion: null,
-        redeliverCount: 0,
-        retryCount: 0,
-        maxRetries: job.maxRetries ?? 1,
-        timeoutMinutes: job.timeoutMinutes ?? 75,
-        errorDetail: res.errorDetail,
-      });
-    } catch (err) {
-      items.push({
-        jobId: job.id,
-        jobName: job.name,
-        repo: job.repo,
-        workflow: job.workflow,
-        ref,
-        inputs: mergedInputs,
-        extractRegex: job.extractRegex,
-        dispatchedAt: nowIso,
-        status: "dispatch_failed",
-        conclusion: null,
-        redeliverCount: 0,
-        retryCount: 0,
-        maxRetries: job.maxRetries ?? 1,
-        timeoutMinutes: job.timeoutMinutes ?? 75,
-        errorDetail: err instanceof Error ? err.message : String(err),
-      });
-    }
+    items.push({
+      jobId: job.id,
+      jobName: job.name,
+      repo: job.repo,
+      workflow: job.workflow,
+      ref,
+      inputs: mergedInputs,
+      extractRegex: job.extractRegex,
+      dispatchedAt: outcome === "indeterminate" ? dispatchStartedAt : nowIso,
+      status: rejection ? "dispatch_failed" : "dispatched",
+      conclusion: null,
+      redeliverCount: 0,
+      retryCount: 0,
+      maxRetries: job.maxRetries ?? 1,
+      timeoutMinutes: job.timeoutMinutes ?? 75,
+      errorDetail: rejection?.error,
+    });
   }
 
   return {
@@ -215,12 +257,13 @@ export async function triggerManualBatch(params: {
 }
 
 async function pollSingleItem(
-  item: JobRunTracker,
+  item: JobRunTrackerWithAttempt,
   batchCreatedAtMs: number,
   env: AppEnv,
   state: HubPersistedState,
   nowMs: number,
   budget: SubrequestBudget,
+  regexBudget: RegexStepBudget,
   bypassMinAge = false,
 ): Promise<void> {
   if (
@@ -267,31 +310,36 @@ async function pollSingleItem(
       return;
     } else {
       const elapsedSinceDispatch = nowMs - dispatchedMs;
-      if (elapsedSinceDispatch >= REDELIVER_AFTER_MS && item.redeliverCount < 1) {
+      if (elapsedSinceDispatch >= REDELIVER_AFTER_MS && item.redeliverCount < 1 && !item.redelivered) {
         if (!canSpendSubrequests(budget, 1)) {
           return;
         }
         spendSubrequests(budget, 1);
-        const redeliver = await dispatchWorkflow({
-          pat,
-          repo: item.repo,
-          workflow: item.workflow,
-          ref: item.ref,
-          inputs: item.inputs,
-        });
         item.redeliverCount += 1;
-        if (redeliver.ok) {
-          item.dispatchedAt = new Date(nowMs).toISOString();
-          console.log(
-            JSON.stringify({
-              event: "missed_run_redelivered",
-              jobId: item.jobId,
-              repo: item.repo,
-            }),
-          );
-        } else {
-          item.status = "dispatch_failed";
-          item.errorDetail = redeliver.errorDetail;
+        try {
+          const redeliver = await dispatchWorkflow({
+            pat,
+            repo: item.repo,
+            workflow: item.workflow,
+            ref: item.ref,
+            inputs: item.inputs,
+          });
+          if (redeliver.ok) {
+            item.dispatchedAt = new Date(nowMs).toISOString();
+            console.log(
+              JSON.stringify({
+                event: "missed_run_redelivered",
+                jobId: item.jobId,
+                repo: item.repo,
+              }),
+            );
+          } else {
+            item.status = "dispatch_failed";
+            item.errorDetail = redeliver.errorDetail;
+          }
+        } catch {
+          // GitHub may have accepted the request. Keep the original lookup window.
+          item.redelivered = true;
         }
         return;
       }
@@ -319,11 +367,63 @@ async function pollSingleItem(
     });
   }
 
-  if (!run) {
-    if (nowMs - batchCreatedAtMs >= item.timeoutMinutes * 60_000) {
+  const batchTimedOut =
+    Number.isFinite(batchCreatedAtMs) &&
+    nowMs - batchCreatedAtMs >= item.timeoutMinutes * 60_000;
+  const priorAttempt = parseRunAttempt(item.rerunFromAttempt);
+  const runAttempt = run ? getRunAttempt(run) : undefined;
+  const highestObservedAttempt = Math.max(
+    parseRunAttempt(item.highestObservedAttempt) ?? 0,
+    priorAttempt ?? 0,
+    runAttempt ?? 0,
+  );
+  if (highestObservedAttempt > 0) {
+    item.highestObservedAttempt = highestObservedAttempt;
+  }
+
+  const rerunAtMs = item.rerunAt ? Date.parse(item.rerunAt) : dispatchedMs;
+  const visibilityCapMs = Math.min(
+    RERUN_VISIBILITY_TIMEOUT_MS,
+    Math.max(MIN_AGE_BEFORE_POLL_MS, item.timeoutMinutes * 60_000),
+  );
+  const visibilityExpired = nowMs - rerunAtMs >= visibilityCapMs;
+  const isPriorAttempt =
+    priorAttempt !== undefined && runAttempt !== undefined && runAttempt <= priorAttempt;
+  const isBelowObservedAttempt =
+    runAttempt !== undefined && runAttempt < highestObservedAttempt;
+  const existingLatest = state.latestRuns[item.jobId];
+
+  let isUnconfirmedRerunCompletion = false;
+  if (
+    run?.status === "completed" &&
+    runAttempt === undefined &&
+    (item.rerunAt !== undefined || priorAttempt !== undefined || item.retryCount > 0)
+  ) {
+    const updatedMs = Date.parse(run.updated_at);
+    const completedMs = item.completedAt === undefined ? -Infinity : Date.parse(item.completedAt);
+    isUnconfirmedRerunCompletion =
+      highestObservedAttempt > 0 || !(updatedMs > rerunAtMs && updatedMs > completedMs);
+  }
+
+  if (
+    !run ||
+    isPriorAttempt ||
+    isBelowObservedAttempt ||
+    isUnconfirmedRerunCompletion ||
+    shouldKeepCachedAttempt(existingLatest, run, runAttempt)
+  ) {
+    const rerunVisibilityTimedOut =
+      visibilityExpired &&
+      (isUnconfirmedRerunCompletion ||
+        ((isPriorAttempt || (!run && item.rerunAt !== undefined)) &&
+          (priorAttempt === undefined || highestObservedAttempt <= priorAttempt)));
+    if (batchTimedOut || rerunVisibilityTimedOut) {
       item.status = "timed_out";
       item.completedAt = new Date(nowMs).toISOString();
-      item.errorDetail = `查询运行状态失败且超过 ${item.timeoutMinutes} 分钟上限`;
+      clearRerunMarkers(item);
+      item.errorDetail = rerunVisibilityTimedOut
+        ? "重跑后未在等待期内发现新运行尝试"
+        : `查询运行状态失败且超过 ${item.timeoutMinutes} 分钟上限`;
     }
     return;
   }
@@ -333,19 +433,22 @@ async function pollSingleItem(
 
   if (run.status !== "completed") {
     item.status = "running";
-    if (nowMs - batchCreatedAtMs >= item.timeoutMinutes * 60_000) {
+    if (batchTimedOut) {
       item.status = "timed_out";
       item.completedAt = new Date(nowMs).toISOString();
+      clearRerunMarkers(item);
       item.errorDetail = `运行超过 ${item.timeoutMinutes} 分钟仍未结束`;
-      state.latestRuns[item.jobId] = {
+      const latest: LatestRunSummaryWithAttempt = {
         jobId: item.jobId,
         runId: run.id,
+        ...(runAttempt === undefined ? {} : { runAttempt }),
         status: "timed_out",
         conclusion: null,
         finishedAt: item.completedAt,
         htmlUrl: item.htmlUrl,
         summary: item.errorDetail,
       };
+      state.latestRuns[item.jobId] = latest;
     }
     return;
   }
@@ -353,27 +456,60 @@ async function pollSingleItem(
   const isRetriableFailure =
     run.conclusion === "failure" || run.conclusion === "timed_out";
 
-  if (isRetriableFailure && item.retryCount < item.maxRetries) {
+  // Use timestamps for numbered completions whose previous attempt was unnumbered.
+  let isStaleCompletedSnapshot = false;
+  if (
+    item.retryCount > 0 &&
+    priorAttempt === undefined &&
+    runAttempt !== undefined &&
+    isRetriableFailure &&
+    Number.isFinite(rerunAtMs)
+  ) {
+    const runUpdatedMs = Date.parse(run.updated_at);
+    isStaleCompletedSnapshot = item.completedAt
+      ? runUpdatedMs === Date.parse(item.completedAt)
+      : runUpdatedMs <= rerunAtMs;
+
+    if (isStaleCompletedSnapshot && !visibilityExpired && !batchTimedOut) {
+      item.status = "running";
+      return;
+    }
+  }
+
+  if (
+    isRetriableFailure &&
+    item.retryCount < item.maxRetries &&
+    !batchTimedOut &&
+    !isStaleCompletedSnapshot
+  ) {
     if (!canSpendSubrequests(budget, 1)) {
       return;
     }
     spendSubrequests(budget, 1);
-    const rerunTriggered = await rerunFailedJobs({
+    const rerunOutcome = await rerunFailedJobsDetailed({
       pat,
       repo: item.repo,
       runId: run.id,
     });
-    if (rerunTriggered) {
+    if (rerunOutcome !== "rejected") {
       item.retryCount += 1;
       item.status = "running";
       item.conclusion = null;
-      item.dispatchedAt = new Date(nowMs).toISOString();
+      item.rerunAt = new Date(nowMs).toISOString();
+      item.dispatchedAt = item.rerunAt;
+      item.completedAt = run.updated_at;
+      if (runAttempt === undefined) {
+        delete item.rerunFromAttempt;
+      } else {
+        item.rerunFromAttempt = runAttempt;
+      }
       console.log(
         JSON.stringify({
           event: "failed_job_auto_retried",
           jobId: item.jobId,
           runId: run.id,
           retryCount: item.retryCount,
+          rerunOutcome,
         }),
       );
       return;
@@ -389,6 +525,7 @@ async function pollSingleItem(
   item.status = "completed";
   item.conclusion = run.conclusion;
   item.completedAt = run.updated_at;
+  clearRerunMarkers(item);
 
   const configuredTail = Number(env.LOG_TAIL_LINES || 4);
   const digestLines =
@@ -396,14 +533,22 @@ async function pollSingleItem(
       ? Math.min(Math.max(configuredTail, 3), 15)
       : 12;
 
-  item.logSummary = await fetchRunLogTail({
+  const logResult = await fetchRunLogTailDetailed({
     pat,
     repo: item.repo,
     runId: run.id,
+    runAttempt,
     maxLines: digestLines,
     forDigest: true,
     extractRegex: item.extractRegex,
+    budget: regexBudget,
   });
+
+  item.logSummary = logResult.streamCapped
+    ? logResult.log
+      ? `${logResult.log}\n${LOG_STREAM_CAPPED_SUMMARY_NOTICE}`
+      : LOG_STREAM_CAPPED_SUMMARY_NOTICE
+    : logResult.log;
 
   const startMs = Date.parse(item.startedAt);
   const endMs = Date.parse(item.completedAt);
@@ -412,16 +557,27 @@ async function pollSingleItem(
       ? (endMs - startMs) / 1000
       : undefined;
 
-  state.latestRuns[item.jobId] = {
+  const reusableSummary =
+    isSameCompletedAttempt(existingLatest, run, runAttempt) && existingLatest.summary
+      ? existingLatest.summary
+      : undefined;
+  const cacheableSummary =
+    !logResult.failed && !logResult.streamCapped && !logResult.regexBudgetExhausted && logResult.log
+      ? logResult.log
+      : reusableSummary;
+
+  const latest: LatestRunSummaryWithAttempt = {
     jobId: item.jobId,
     runId: run.id,
+    ...(runAttempt === undefined ? {} : { runAttempt }),
     status: "completed",
     conclusion: item.conclusion,
     finishedAt: item.completedAt,
     durationSeconds,
     htmlUrl: item.htmlUrl,
-    summary: item.logSummary,
+    summary: cacheableSummary,
   };
+  state.latestRuns[item.jobId] = latest;
 }
 
 /**
@@ -439,13 +595,14 @@ export async function syncActiveBatchesNow(
 
   const config = await loadHubConfig(env);
   const budget = createSubrequestBudget();
+  const regexBudget = createRegexStepBudget(INVOCATION_REGEX_STEP_LIMIT);
 
   let completedBatches = 0;
   const remaining: ActiveBatch[] = [];
   for (const batch of state.activeBatches) {
     const createdAtMs = Date.parse(batch.createdAt);
     for (const item of batch.items) {
-      await pollSingleItem(item, createdAtMs, env, state, nowMs, budget, true);
+      await pollSingleItem(item, createdAtMs, env, state, nowMs, budget, regexBudget, true);
     }
     if (batch.items.every(isItemSettled)) {
       const digestHtml = formatBatchDigestHtml(batch, config, env, nowMs);
@@ -483,6 +640,7 @@ export async function generateLiveDigestHtml(
   const items: JobRunTracker[] = [];
   let stateUpdated = false;
   const budget = createSubrequestBudget();
+  const regexBudget = createRegexStepBudget(INVOCATION_REGEX_STEP_LIMIT);
   const configuredTail = Math.min(Math.max(Number(env.LOG_TAIL_LINES || 4), 3), 12);
 
   for (const job of enabledJobs) {
@@ -498,43 +656,88 @@ export async function generateLiveDigestHtml(
       });
     }
 
-    if (run) {
-      const canReuseCachedSummary =
-        !forceRefreshLogs &&
-        cached &&
-        cached.runId === run.id &&
-        typeof cached.summary === "string" &&
-        cached.summary.length > 0;
+    const runAttempt = run ? getRunAttempt(run) : undefined;
+    if (run && !shouldKeepCachedAttempt(cached, run, runAttempt)) {
+      const sameAttemptCached = isSameCompletedAttempt(cached, run, runAttempt) ? cached : undefined;
+      const existingCleanSummary =
+        sameAttemptCached &&
+        typeof sameAttemptCached.summary === "string" &&
+        sameAttemptCached.summary.length > 0
+          ? sameAttemptCached.summary
+          : undefined;
+      const canReuseCachedSummary = !forceRefreshLogs && Boolean(existingCleanSummary);
 
-      let summary = cached?.summary ?? "";
+      let renderedSummary = existingCleanSummary ?? "";
+      let persistedSummary: string | undefined = existingCleanSummary;
+
       if (
         !canReuseCachedSummary &&
         run.status === "completed" &&
         canSpendSubrequests(budget, LOG_TAIL_FETCH_COST)
       ) {
         spendSubrequests(budget, LOG_TAIL_FETCH_COST);
-        summary = await fetchRunLogTail({
+        const logResult = await fetchRunLogTailDetailed({
           pat: env.GITHUB_PAT,
           repo: job.repo,
           runId: run.id,
+          runAttempt,
           maxLines: run.conclusion === "success" ? configuredTail : 10,
           forDigest: true,
           extractRegex: job.extractRegex,
+          budget: regexBudget,
         });
 
+        if (!logResult.failed && !logResult.streamCapped) {
+          if (logResult.log.length > 0) {
+            renderedSummary = logResult.log;
+            if (!logResult.regexBudgetExhausted) {
+              persistedSummary = logResult.log;
+            }
+          } else {
+            renderedSummary = existingCleanSummary ?? "";
+            persistedSummary = existingCleanSummary;
+          }
+        } else if (logResult.streamCapped) {
+          renderedSummary = logResult.log
+            ? `${logResult.log}\n${LOG_STREAM_CAPPED_SUMMARY_NOTICE}`
+            : existingCleanSummary
+              ? `${existingCleanSummary}\n${LOG_STREAM_CAPPED_SUMMARY_NOTICE}`
+              : LOG_STREAM_CAPPED_SUMMARY_NOTICE;
+          persistedSummary = existingCleanSummary;
+        } else {
+          renderedSummary = existingCleanSummary ?? "";
+          persistedSummary = existingCleanSummary;
+        }
+      }
+
+      if (run.status === "completed") {
         const t0 = Date.parse(run.run_started_at ?? run.created_at);
         const t1 = Date.parse(run.updated_at);
-        state.latestRuns[job.id] = {
+        const durationSeconds =
+          Number.isFinite(t0) && Number.isFinite(t1) && t1 >= t0
+            ? (t1 - t0) / 1000
+            : undefined;
+        const nextLatest: LatestRunSummaryWithAttempt = {
           jobId: job.id,
           runId: run.id,
+          ...(runAttempt === undefined ? {} : { runAttempt }),
           status: "completed",
           conclusion: run.conclusion,
           finishedAt: run.updated_at,
-          durationSeconds: Number.isFinite(t0) && Number.isFinite(t1) && t1 >= t0 ? (t1 - t0) / 1000 : undefined,
+          durationSeconds,
           htmlUrl: run.html_url,
-          summary,
+          summary: persistedSummary,
         };
-        stateUpdated = true;
+        const changed =
+          !sameAttemptCached ||
+          sameAttemptCached.finishedAt !== nextLatest.finishedAt ||
+          sameAttemptCached.summary !== nextLatest.summary ||
+          sameAttemptCached.durationSeconds !== nextLatest.durationSeconds ||
+          sameAttemptCached.htmlUrl !== nextLatest.htmlUrl;
+        if (changed) {
+          state.latestRuns[job.id] = nextLatest;
+          stateUpdated = true;
+        }
       }
 
       items.push({
@@ -554,20 +757,39 @@ export async function generateLiveDigestHtml(
         retryCount: 0,
         maxRetries: job.maxRetries ?? 1,
         timeoutMinutes: job.timeoutMinutes ?? 75,
-        logSummary: summary,
+        logSummary: renderedSummary,
       });
     } else if (cached) {
+      const finishedMs = Date.parse(cached.finishedAt);
+      const hasValidFinished = Number.isFinite(finishedMs);
+      const validDurationMs =
+        typeof cached.durationSeconds === "number" &&
+        Number.isFinite(cached.durationSeconds) &&
+        cached.durationSeconds >= 0 &&
+        cached.durationSeconds <= 365 * 86_400
+          ? cached.durationSeconds * 1000
+          : undefined;
+      const rawStartMs =
+        hasValidFinished && validDurationMs !== undefined
+          ? finishedMs - validDurationMs
+          : finishedMs;
+      const safeStartedAt =
+        hasValidFinished && Number.isFinite(rawStartMs) && Math.abs(rawStartMs) <= 8.64e15
+          ? new Date(rawStartMs).toISOString()
+          : undefined;
+      const safeFinishedAt = hasValidFinished
+        ? new Date(finishedMs).toISOString()
+        : new Date(nowMs).toISOString();
+
       items.push({
         jobId: job.id,
         jobName: job.name,
         repo: job.repo,
         workflow: job.workflow,
         ref: job.ref || "main",
-        dispatchedAt: cached.finishedAt,
-        startedAt: cached.finishedAt,
-        completedAt: cached.durationSeconds !== undefined
-          ? new Date(Date.parse(cached.finishedAt) + cached.durationSeconds * 1000).toISOString()
-          : cached.finishedAt,
+        dispatchedAt: safeStartedAt ?? safeFinishedAt,
+        startedAt: safeStartedAt,
+        completedAt: hasValidFinished ? safeFinishedAt : undefined,
         status: cached.status,
         conclusion: cached.conclusion,
         runId: cached.runId,
@@ -615,7 +837,7 @@ function collectKeepAliveTargets(config: HubConfig): KeepAliveTarget[] {
   const targets: KeepAliveTarget[] = [];
   for (const job of config.jobs) {
     if (job.enabled === false || job.keepAlive === false) continue;
-    const key = `${job.repo}#${job.workflow}`;
+    const key = `${job.repo.toLowerCase()}#${job.workflow}`;
     if (seenKeys.has(key)) continue;
     seenKeys.add(key);
     targets.push({ name: job.name, repo: job.repo, workflow: job.workflow });
@@ -872,11 +1094,12 @@ export async function runScheduledTick(
   let completedBatches = 0;
 
   if (state.activeBatches.length > 0) {
+    const regexBudget = createRegexStepBudget(INVOCATION_REGEX_STEP_LIMIT);
     const remainingBatches: ActiveBatch[] = [];
     for (const batch of state.activeBatches) {
       const createdAtMs = Date.parse(batch.createdAt);
       for (const item of batch.items) {
-        await pollSingleItem(item, createdAtMs, env, state, nowMs, budget, false);
+        await pollSingleItem(item, createdAtMs, env, state, nowMs, budget, regexBudget);
       }
 
       if (batch.items.every(isItemSettled)) {
