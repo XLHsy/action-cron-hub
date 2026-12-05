@@ -718,6 +718,7 @@ async function requestWorkflowDispatch(
         "Content-Type": "application/json",
       },
       body: JSON.stringify(payload),
+      redirect: "manual",
       signal: controller.signal,
     };
     let resp: Response;
@@ -768,32 +769,44 @@ export async function dispatchWorkflowDetailed(
 }
 
 /**
+ * Lower-bound clock-skew tolerance for matching `created_at` against `dispatchedAt`.
  * GitHub `created_at` has 1-second precision and comes from a different clock than the
- * Worker, so a run created by our dispatch may appear to be up to ~1s "before" it.
- * Kept deliberately tiny so an older run (e.g. one triggered by `schedule` or a manual
- * click right before us) can never be mistaken for ours.
+ * Worker, so a run created by our dispatch may appear to be up to ~1s earlier than the
+ * Worker timestamp. Kept small to limit adoption of pre-existing runs.
  */
 export const DISPATCH_CLOCK_SKEW_MS = 2_000;
 
 /**
  * Result of looking up the run created by our `workflow_dispatch`:
- * - `found`: a run that is definitely ours.
- * - `none`:  GitHub answered successfully and there is no matching run yet.
- * - `error`: the lookup itself failed (5xx / rate limit / network) — callers must NOT
- *            treat this as "missing", otherwise they would re-dispatch and double-run.
+ * - `found`: heuristic match for our dispatch (oldest non-excluded same-ref
+ *            `workflow_dispatch` run with `created_at >= dispatchedAt - DISPATCH_CLOCK_SKEW_MS`).
+ * - `none`:  GitHub answered successfully and there is no qualifying run yet.
+ * - `error`: the lookup itself failed (3xx / 4xx / 5xx / rate limit / network) — callers
+ *            must NOT treat this as "missing", otherwise they would re-dispatch and double-run.
  */
 export type RunLookupResult =
   | { kind: "found"; run: GitHubWorkflowRun }
   | { kind: "none" }
   | { kind: "error"; status: number };
 
+/**
+ * Finds the workflow run created by our `workflow_dispatch`.
+ *
+ * Heuristic boundary: GitHub's `POST /dispatches` returns HTTP 204 without a run ID, so
+ * attribution correlates on `event=workflow_dispatch`, `head_branch`, the lower-bound
+ * tolerance `created_at >= dispatchedAt - DISPATCH_CLOCK_SKEW_MS` (2s), and `excludeRunIds`
+ * (in-flight items plus known settled runs). An unrecorded external manual trigger on the
+ * exact same `repo#workflow#ref` — whether created inside the 2-second lower-bound window
+ * or created later while our hub-dispatched run is still invisible — remains inherently
+ * indistinguishable from our dispatch.
+ */
 export async function findMatchingWorkflowRun(params: {
   pat: string;
   repo: string;
   workflow: string;
   ref: string;
   dispatchedAtIso: string;
-  /** Run IDs already attributed to other tracked items (never match them twice). */
+  /** Run IDs already claimed by tracked items or recent settled runs (never match them again). */
   excludeRunIds?: ReadonlySet<number>;
 }): Promise<RunLookupResult> {
   let owner: string;
@@ -821,6 +834,7 @@ export async function findMatchingWorkflowRun(params: {
   try {
     resp = await fetch(url, {
       headers: buildGitHubHeaders(params.pat),
+      redirect: "manual",
       signal: AbortSignal.timeout(DEFAULT_API_FETCH_TIMEOUT_MS),
     });
   } catch {
@@ -877,22 +891,26 @@ export async function getLatestWorkflowRun(params: {
   pat: string;
   repo: string;
   workflow: string;
+  branch?: string;
 }): Promise<GitHubWorkflowRun | null> {
   let owner: string;
   let name: string;
   let encodedWorkflow: string;
+  let branchQuery: string;
   try {
     ({ owner, name } = parseRepoSlug(params.repo));
     encodedWorkflow = encodeURIComponent(validateWorkflowRef(params.workflow));
+    branchQuery = params.branch === undefined ? "" : `branch=${encodeURIComponent(params.branch)}&`;
   } catch {
     return null;
   }
-  const url = `${GITHUB_API_BASE}/repos/${owner}/${name}/actions/workflows/${encodedWorkflow}/runs?per_page=1`;
+  const url = `${GITHUB_API_BASE}/repos/${owner}/${name}/actions/workflows/${encodedWorkflow}/runs?${branchQuery}per_page=1`;
 
   let resp: Response;
   try {
     resp = await fetch(url, {
       headers: buildGitHubHeaders(params.pat),
+      redirect: "manual",
       signal: AbortSignal.timeout(DEFAULT_API_FETCH_TIMEOUT_MS),
     });
   } catch {
@@ -934,6 +952,7 @@ export async function getWorkflowRun(params: {
   try {
     resp = await fetch(url, {
       headers: buildGitHubHeaders(params.pat),
+      redirect: "manual",
       signal: AbortSignal.timeout(DEFAULT_API_FETCH_TIMEOUT_MS),
     });
   } catch {
@@ -1009,6 +1028,8 @@ export interface FetchRunLogTailParams {
   budget?: RegexStepBudget;
   maxTotalBytes?: number;
   timeoutMs?: number;
+  /** Optional callback invoked immediately before each outbound `fetch` hop (at most 3). */
+  onSubrequest?: () => void;
 }
 
 export interface FetchRunLogTailResult {
@@ -1054,6 +1075,7 @@ export async function fetchRunLogTailDetailed(
     const attemptPath = runAttempt === undefined ? "" : `/attempts/${runAttempt}`;
     const jobsUrl =
       `${GITHUB_API_BASE}/repos/${owner}/${name}/actions/runs/${params.runId}${attemptPath}/jobs?per_page=10`;
+    params.onSubrequest?.();
     const jobsResp = await fetch(jobsUrl, {
       headers: buildGitHubHeaders(params.pat),
       redirect: "manual",
@@ -1085,6 +1107,7 @@ export async function fetchRunLogTailDetailed(
     }
 
     const logEndpoint = `${GITHUB_API_BASE}/repos/${owner}/${name}/actions/jobs/${targetJob.id}/logs`;
+    params.onSubrequest?.();
     const redirectResp = await fetch(logEndpoint, {
       headers: buildGitHubHeaders(params.pat),
       redirect: "manual",
@@ -1102,6 +1125,7 @@ export async function fetchRunLogTailDetailed(
       if (!safeTarget) {
         return failedResult;
       }
+      params.onSubrequest?.();
       finalResp = await fetch(safeTarget.toString(), {
         headers: { "User-Agent": USER_AGENT },
         redirect: "manual",
@@ -1145,18 +1169,24 @@ export async function fetchRunLogTail(params: FetchRunLogTailParams): Promise<st
   return res.log;
 }
 
-export async function ensureWorkflowActive(params: {
+interface WorkflowKeepAliveParams {
   pat: string;
   repo: string;
   workflow: string;
-}): Promise<{
+}
+
+interface WorkflowKeepAliveResult {
   repo: string;
   workflow: string;
   previousState: string;
   reEnabled: boolean;
   failed: boolean;
   subrequestsUsed: number;
-}> {
+}
+
+export async function inspectWorkflowForKeepAlive(
+  params: WorkflowKeepAliveParams,
+): Promise<WorkflowKeepAliveResult & { enable?: () => Promise<boolean> }> {
   let owner: string;
   let name: string;
   let encodedWorkflow: string;
@@ -1179,6 +1209,7 @@ export async function ensureWorkflowActive(params: {
   try {
     infoResp = await fetch(baseUrl, {
       headers: buildGitHubHeaders(params.pat),
+      redirect: "manual",
       signal: AbortSignal.timeout(DEFAULT_API_FETCH_TIMEOUT_MS),
     });
   } catch {
@@ -1238,34 +1269,37 @@ export async function ensureWorkflowActive(params: {
     };
   }
 
-  let enableResp: Response;
-  try {
-    enableResp = await fetch(`${baseUrl}/enable`, {
-      method: "PUT",
-      headers: buildGitHubHeaders(params.pat),
-      signal: AbortSignal.timeout(DEFAULT_API_FETCH_TIMEOUT_MS),
-    });
-  } catch {
-    return {
-      repo: params.repo,
-      workflow: params.workflow,
-      previousState: workflowState,
-      reEnabled: false,
-      failed: true,
-      subrequestsUsed: 2,
-    };
-  }
-  void enableResp.body?.cancel().catch(() => {});
-
-  const ok = enableResp.status === 204;
   return {
     repo: params.repo,
     workflow: params.workflow,
     previousState: workflowState,
-    reEnabled: ok,
-    failed: !ok,
-    subrequestsUsed: 2,
+    reEnabled: false,
+    failed: false,
+    subrequestsUsed: 1,
+    async enable() {
+      try {
+        const response = await fetch(`${baseUrl}/enable`, {
+          method: "PUT",
+          headers: buildGitHubHeaders(params.pat),
+          redirect: "manual",
+          signal: AbortSignal.timeout(DEFAULT_API_FETCH_TIMEOUT_MS),
+        });
+        void response.body?.cancel().catch(() => {});
+        return response.status === 204;
+      } catch {
+        return false;
+      }
+    },
   };
+}
+
+export async function ensureWorkflowActive(
+  params: WorkflowKeepAliveParams,
+): Promise<WorkflowKeepAliveResult> {
+  const { enable, ...inspection } = await inspectWorkflowForKeepAlive(params);
+  if (!enable) return inspection;
+  const reEnabled = await enable();
+  return { ...inspection, reEnabled, failed: !reEnabled, subrequestsUsed: 2 };
 }
 
 export async function verifyGitHubPat(
