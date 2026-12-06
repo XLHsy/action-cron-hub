@@ -1,648 +1,674 @@
-import type {
-  DiscoveredWorkflowCandidate,
-  GitHubWorkflowInfo,
-  GitHubWorkflowJob,
-  GitHubWorkflowRun,
-} from "./types";
+import type { DiscoveredWorkflowCandidate, GitHubWorkflowInfo, GitHubWorkflowJob, GitHubWorkflowRun } from "./types";
 import { APP_VERSION } from "./version";
 
-const GITHUB_API_BASE = "https://api.github.com";
-const USER_AGENT = `action-cron-hub/${APP_VERSION}`;
-const DEFAULT_MAX_LOG_BYTES = 65_536; // 64 KB sliding tail window to protect 128 MB Worker memory limit
+const API = "https://api.github.com";
+const AGENT = `action-cron-hub/${APP_VERSION}`;
+const LOG_CAP = 4 * 1024 * 1024, SCAN_CAP = 262_144;
 
-export function parseRepoSlug(repo: string): { owner: string; name: string } {
-  const trimmed = repo.trim();
-  const match = /^([\w.-]+)\/([\w.-]+)$/.exec(trimmed);
-  if (!match || !match[1] || !match[2]) {
+export interface SubrequestBudget {
+  remaining(): number;
+  tryConsume(n?: number): boolean;
+  used(): number;
+  readonly deadlineMs?: number;
+}
+
+function createBudget(limit: number): SubrequestBudget {
+  let used = 0;
+  return {
+    remaining: () => limit - used,
+    used: () => used,
+    tryConsume(n = 1) {
+      if (!Number.isInteger(n) || n < 1 || used + n > limit) return false;
+      used += n;
+      return true;
+    },
+  };
+}
+
+type GitHubRequest = { pat: string; budget?: SubrequestBudget };
+type RepoRequest = GitHubRequest & { repo: string };
+type WorkflowRequest = RepoRequest & { workflow: string };
+type RunRequest = RepoRequest & { runId: number };
+type DispatchRequest = WorkflowRequest & { ref: string; inputs?: Record<string, string> };
+export type ExtendedRun = GitHubWorkflowRun & { run_attempt?: number };
+
+const trimmed = (s: string) => typeof s === "string" ? s.trim() : "";
+const floorOr = (n: number, fallback: number, min = 0) =>
+  Number.isFinite(n) ? Math.max(min, Math.floor(n)) : fallback;
+
+export function parseRepoSlug(repo: string) {
+  const [owner = "", name = "", extra] = trimmed(repo).split("/");
+  if (extra !== undefined || !/^[A-Za-z0-9](?:[A-Za-z0-9_-]{0,37}[A-Za-z0-9])?$/.test(owner) ||
+      !/^[A-Za-z0-9._-]{1,100}$/.test(name) || name.endsWith(".")) {
     throw new Error(`Invalid GitHub repo slug "${repo}" (expected "owner/repo")`);
   }
-  return { owner: match[1], name: match[2] };
+  return { owner, name };
 }
 
-function buildGitHubHeaders(pat: string): HeadersInit {
-  return {
-    Authorization: `Bearer ${pat}`,
-    Accept: "application/vnd.github+json",
-    "X-GitHub-Api-Version": "2022-11-28",
-    "User-Agent": USER_AGENT,
-  };
+export function validateWorkflowRef(workflow: string) {
+  const value = typeof workflow === "string" && !/[\u0000-\u001f\u007f-\u009f\uD800-\uDFFF]/u.test(workflow)
+    ? workflow.trim() : "";
+  if (!value || value.length > 255 || value === "." || value === ".." || /[/\\]/.test(value)) {
+    throw new Error("Invalid GitHub workflow reference");
+  }
+  return value;
 }
 
-/**
- * Reads at most the last `maxBytes` bytes from a streaming `Response` body without
- * buffering the entire response in memory. Safe on multi-megabyte Action job logs.
- */
-export async function readResponseTailText(
-  response: Response,
-  maxBytes = DEFAULT_MAX_LOG_BYTES,
-): Promise<{ text: string; truncated: boolean }> {
-  if (!response.body) {
-    return { text: "", truncated: false };
+function actionsUrl(repo: string) {
+  const { owner, name } = parseRepoSlug(repo);
+  return `${API}/repos/${owner}/${name}/actions`;
+}
+const workflowUrl = ({ repo, workflow }: WorkflowRequest) =>
+  `${actionsUrl(repo)}/workflows/${encodeURIComponent(validateWorkflowRef(workflow))}`;
+const runUrl = ({ repo, runId }: RunRequest) => `${actionsUrl(repo)}/runs/${encodeURIComponent(String(runId))}`;
+
+class RequestError extends Error {
+  constructor(message: string, readonly status = 0, readonly budgetExhausted = false) { super(message); }
+}
+function failure(e: unknown) {
+  const err = e instanceof RequestError ? e : undefined;
+  return { status: err?.status ?? 0, budgetExhausted: err?.budgetExhausted ?? false };
+}
+const message = (e: unknown) => e instanceof Error ? e.message : String(e);
+const httpError = (status: number) => new RequestError(`HTTP ${status}`, status);
+const timeout = () => new RequestError("GitHub request timed out");
+const ignore = () => {};
+
+function waitFor<T>(pending: Promise<T>, signal: AbortSignal) {
+  return new Promise<T>((resolve, reject) => {
+    const abort = () => reject(timeout());
+    const settle = <V>(fn: (v: V) => void) => (v: V) => {
+      signal.removeEventListener("abort", abort);
+      fn(v);
+    };
+    pending.then(settle<T>(resolve), settle<unknown>(reject));
+    if (signal.aborted) abort();
+    else signal.addEventListener("abort", abort, { once: true });
+  });
+}
+
+async function timed<T>(budget: SubrequestBudget | undefined, fn: (s: AbortSignal) => Promise<T>) {
+  const ctrl = new AbortController();
+  const left = (budget?.deadlineMs ?? Infinity) - Date.now();
+  const timer = setTimeout(() => ctrl.abort(), Math.max(0, Math.min(12_000, left)));
+  try { return await fn(ctrl.signal); }
+  finally { clearTimeout(timer); }
+}
+
+function signedLogTarget(url: URL) {
+  const host = url.hostname.toLowerCase().replace(/\.$/, "");
+  return url.protocol === "https:" && !url.username && !url.password && host.includes(".") &&
+    !/(?:^|\.)(?:localhost|local|internal)$|^127\.|:|^(?:\d+\.){3}\d+$/.test(host);
+}
+
+type WriteMethod = "POST" | "PUT";
+type RequestOptions = { method?: WriteMethod; body?: string; signedLog?: boolean };
+
+class Api {
+  constructor(private params: GitHubRequest, readonly signal: AbortSignal) {}
+
+  async cancel(r: Response) {
+    if (r.body) await waitFor(r.body.cancel(), this.signal).catch(ignore);
   }
 
-  const reader = response.body.getReader();
-  let ring = new Uint8Array(0);
-  let totalRead = 0;
-
-  try {
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      if (!value || value.byteLength === 0) continue;
-
-      totalRead += value.byteLength;
-      if (value.byteLength >= maxBytes) {
-        ring = value.slice(value.byteLength - maxBytes);
-      } else if (ring.byteLength + value.byteLength <= maxBytes) {
-        const merged = new Uint8Array(ring.byteLength + value.byteLength);
-        merged.set(ring, 0);
-        merged.set(value, ring.byteLength);
-        ring = merged;
-      } else {
-        const keepFromOld = maxBytes - value.byteLength;
-        const merged = new Uint8Array(maxBytes);
-        merged.set(ring.subarray(ring.byteLength - keepFromOld), 0);
-        merged.set(value, keepFromOld);
-        ring = merged;
+  async send(url: string, { method, body, signedLog }: RequestOptions = {}) {
+    const { params, signal } = this;
+    let redirects = 0, downloads = 0;
+    for (;;) {
+      if (signal.aborted) throw timeout();
+      if (params.budget && !params.budget.tryConsume()) throw new RequestError("GitHub subrequest budget exhausted", 0, true);
+      const headers: Record<string, string> = { "User-Agent": AGENT };
+      if (!downloads) {
+        headers.Authorization = `Bearer ${params.pat}`;
+        headers.Accept = "application/vnd.github+json";
+        headers["X-GitHub-Api-Version"] = "2022-11-28";
+        if (body !== undefined) headers["Content-Type"] = "application/json";
       }
+      const r = await waitFor(fetch(url, { method: method ?? "GET", headers, body, redirect: "manual", signal }), signal);
+      if (method || ![301, 302, 303, 307, 308].includes(r.status)) return r;
+      const location = r.headers.get("Location");
+      await this.cancel(r);
+      if (!location) throw new RequestError("GitHub redirect has no Location", r.status);
+      const target = new URL(location, url);
+      if (!downloads && target.origin === API) {
+        if (target.username || target.password || redirects >= 1) throw new RequestError("GitHub API redirect rejected", r.status);
+        redirects++;
+      } else {
+        if (!signedLog || downloads >= 2 || !signedLogTarget(target)) throw new RequestError("GitHub log redirect rejected", r.status);
+        downloads++;
+      }
+      url = target.href;
     }
+  }
+
+  async check(r: Response) {
+    if (r.ok) return;
+    await this.cancel(r);
+    throw httpError(r.status);
+  }
+
+  async read<T>(r: Response) {
+    await this.check(r);
+    return (await waitFor(r.json(), this.signal)) as T;
+  }
+
+  async json<T>(url: string) { return this.read<T>(await this.send(url)); }
+
+  async status(url: string, method: WriteMethod) {
+    const r = await this.send(url, { method });
+    await this.cancel(r);
+    return r.status;
+  }
+
+  async enable(params: WorkflowRequest) {
+    const status = await this.status(`${workflowUrl(params)}/enable`, "PUT");
+    if (status !== 204) throw httpError(status);
+  }
+
+  async workflows(repo: string): Promise<GitHubWorkflowInfo[]> {
+    const data = await this.json<{ workflows?: GitHubWorkflowInfo[] }>(`${actionsUrl(repo)}/workflows?per_page=10`);
+    return Array.isArray(data?.workflows) ? data.workflows : [];
+  }
+}
+
+function withApi<T>(params: GitHubRequest, fn: (api: Api) => Promise<T>) {
+  return timed(params.budget, signal => fn(new Api(params, signal)));
+}
+
+type ResponseTail = { text: string; truncated: boolean; streamError?: boolean; sizeExceeded?: boolean };
+
+async function readTail(r: Response, maxBytes: number, signal: AbortSignal): Promise<ResponseTail> {
+  if (!r.body) return { text: "", truncated: false };
+  const limit = floorOr(maxBytes, LOG_CAP), reader = r.body.getReader();
+  const maxTotalRead = Math.max(limit * 4, 16 * 1024 * 1024);
+  let buf = new Uint8Array(0), length = 0, end = 0, totalRead = 0;
+  let before: number | undefined, interrupted = false, streamError = false;
+  let sizeExceeded = false;
+  try {
+    for (;;) {
+      const { done, value } = await waitFor(reader.read(), signal);
+      if (done) break;
+      if (!value?.length) continue;
+      totalRead += value.length;
+      if (totalRead > maxTotalRead) {
+        interrupted = true;
+        streamError = true;
+        sizeExceeded = true;
+        break;
+      }
+      const skip = Math.max(0, value.length - limit), part = value.subarray(skip);
+      const drop = Math.max(0, length + part.length - limit);
+      const size = length - drop + part.length;
+      if (skip) before = value[skip - 1];
+      else if (drop) before = buf[(end + buf.length - length + drop - 1) % buf.length];
+      if (!size) continue;
+      if (size > buf.length) {
+        const grown = new Uint8Array(Math.min(limit, Math.max(size, buf.length * 2)));
+        grown.set(buf.subarray(drop, length));
+        buf = grown;
+        end = length - drop;
+      }
+      const split = Math.min(part.length, buf.length - end);
+      buf.set(part.subarray(0, split), end);
+      buf.set(part.subarray(split));
+      end = (end + part.length) % buf.length;
+      length = size;
+    }
+  } catch {
+    interrupted = true;
+    streamError = true;
   } finally {
+    await waitFor(reader.cancel(), signal).catch(ignore);
     reader.releaseLock();
   }
-
-  const truncated = totalRead > maxBytes;
-  const decoded = new TextDecoder("utf-8").decode(ring);
-  if (!truncated) {
-    return { text: decoded, truncated: false };
+  const start = (end + buf.length - length) % (buf.length || 1);
+  let tail = buf.subarray(start, start + length);
+  if (tail.length < length) {
+    const whole = new Uint8Array(length);
+    whole.set(tail);
+    whole.set(buf.subarray(0, length - tail.length), tail.length);
+    tail = whole;
   }
-
-  const firstNewline = decoded.indexOf("\n");
-  return {
-    text: firstNewline >= 0 ? decoded.slice(firstNewline + 1) : decoded,
-    truncated: true,
-  };
+  let first = 0;
+  if (before !== undefined) while (first < tail.length && (tail[first]! & 0xc0) === 0x80) first++;
+  const text = new TextDecoder().decode(tail.subarray(first));
+  const cut = before !== undefined && before !== 10 ? text.indexOf("\n") + 1 : 0;
+  return { text: text.slice(cut), truncated: before !== undefined || interrupted, streamError, sizeExceeded };
 }
 
-async function readBoundedError(response: Response, maxChars = 280): Promise<string> {
-  const { text } = await readResponseTailText(response, 4096);
-  return text.replace(/\s+/g, " ").trim().slice(0, maxChars);
-}
-
-const RUNNER_NOISE_PREFIXES = [
-  "[command]",
-  "##[command]",
-  "Current runner version:",
-  "Prepare all required actions",
-  "Getting action download info",
-  "Download action repository ",
-  "Temporarily overriding HOME=",
-  "Adding repository directory to the temporary git global config",
-  "Deleting the contents of '/home/runner/work/",
-  "(Use `node --trace-deprecation",
-  "Node.js 20 actions are deprecated",
-  "Collecting ",
-  "Downloading ",
-  "Installing collected packages:",
-  "Successfully installed ",
-  "Requirement already satisfied:",
-  "开始推送到:",
-  "使用代理：",
-  "Response status: OK",
-  'Response content: {"ok":true',
-  "未配置 TG_BOT_TOKEN 或 TG_CHAT_ID，跳过通知",
-];
-
-const DIGEST_BOILERPLATE_PREFIXES = [
-  "应用目录：",
-  "运行环境：",
-  "运行结束",
-  "FlowStart ",
-  "FlowCompleted ",
-  "Cookie完整，不需要Set Cookie",
-  "BiliBiliToolPro 开始运行",
-];
-
-function isRunnerNoiseLine(trimmed: string, forDigest: boolean): boolean {
-  if (!trimmed) return true;
-  for (const prefix of RUNNER_NOISE_PREFIXES) {
-    if (trimmed.startsWith(prefix)) return true;
-  }
-  // 40-char git commit SHA emitted by actions/checkout
-  if (/^[0-9a-f]{40}$/i.test(trimmed)) return true;
-  // pip / tqdm Unicode progress bars
-  if (/^[━█▏▎▍▌▋▊▉\s0-9./]+(?:MB|kB|B)\b/.test(trimmed)) return true;
-
-  if (forDigest) {
-    if (/^[=\-*_#]{3,}.*[=\-*_#]{3,}$/.test(trimmed)) return true;
-    if (/^[=\-*_#]{6,}$/.test(trimmed)) return true;
-    if (trimmed.includes("开源 by https://github.com/")) return true;
-    for (const bp of DIGEST_BOILERPLATE_PREFIXES) {
-      if (trimmed.startsWith(bp)) return true;
+export function readResponseTailTextDetailed(response: Response, maxBytes = LOG_CAP) {
+  return timed(undefined, async signal => {
+    const tail = await readTail(response, maxBytes, signal);
+    if (tail.sizeExceeded) {
+      return {
+        text: "⚠️ 日志流超过 16 MiB 安全读取上限，未获取完整末尾日志。",
+        truncated: true,
+        streamError: true,
+        sizeExceeded: true,
+      };
     }
-  }
-  return false;
-}
-
-/**
- * Cleans raw GitHub Actions job logs:
- * - Strips leading UTC timestamps (even when nested), ANSI codes, and Serilog `[HH:MM:SS INF]` tags
- * - Skips verbose `##[group] ... ##[endgroup]`, checkout git noise, pip bars, and push webhook receipts
- * - Stops before `Post job cleanup.` teardown noise
- */
-export function extractCleanActionLog(
-  rawLog: string,
-  options: { maxLines: number; forDigest?: boolean; extractRegex?: string } = {
-    maxLines: 20,
-  },
-): string {
-  const lines = rawLog.replace(/\r\n/g, "\n").split("\n");
-  const cleaned: string[] = [];
-  let inGroup = false;
-  const forDigest = Boolean(options.forDigest);
-
-  for (const rawLine of lines) {
-    let stripped = rawLine
-      .replace(/^\uFEFF/, "")
-      // Strip one or two leading ISO-8601 UTC timestamps
-      .replace(/^(?:\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z\s*)+/, "")
-      // eslint-disable-next-line no-control-regex
-      .replace(/\x1b\[[0-9;]*[a-zA-Z]/g, "")
-      .trimEnd();
-
-    if (stripped.startsWith("##[group]")) {
-      inGroup = true;
-      continue;
-    }
-    if (stripped.startsWith("##[endgroup]")) {
-      inGroup = false;
-      continue;
-    }
-    if (stripped === "Post job cleanup." || stripped === "Cleaning up orphan processes") {
-      break;
-    }
-
-    if (inGroup && !stripped.startsWith("##[error]")) {
-      continue;
-    }
-
-    // Strip optional Serilog `[02:56:38 INF] ` prefix for cleaner readability
-    stripped = stripped.replace(/^\[\d{2}:\d{2}:\d{2}\s+(?:INF|INFO|DBG|WRN)\]\s*/, "");
-    const trimmed = stripped.trim();
-
-    if (isRunnerNoiseLine(trimmed, forDigest)) {
-      continue;
-    }
-
-    cleaned.push(stripped.replace(/^##\[error\]\s*/, "❌ "));
-  }
-
-  let filtered = cleaned;
-  if (options.extractRegex) {
-    try {
-      const regex = new RegExp(options.extractRegex, "i");
-      const matched = cleaned.filter((line) => regex.test(line));
-      if (matched.length > 0) {
-        filtered = matched;
-      }
-    } catch {
-      // Ignore invalid user regex and fall back to standard tail lines
-    }
-  }
-
-  return filtered.slice(-options.maxLines).join("\n");
-}
-
-export async function dispatchWorkflow(params: {
-  pat: string;
-  repo: string;
-  workflow: string;
-  ref: string;
-  inputs?: Record<string, string>;
-}): Promise<{ ok: boolean; status: number; errorDetail?: string }> {
-  const { owner, name } = parseRepoSlug(params.repo);
-  const url = `${GITHUB_API_BASE}/repos/${owner}/${name}/actions/workflows/${encodeURIComponent(params.workflow)}/dispatches`;
-
-  const payload: { ref: string; inputs?: Record<string, string> } = {
-    ref: params.ref,
-  };
-  if (params.inputs && Object.keys(params.inputs).length > 0) {
-    payload.inputs = params.inputs;
-  }
-
-  const resp = await fetch(url, {
-    method: "POST",
-    headers: {
-      ...buildGitHubHeaders(params.pat),
-      "Content-Type": "application/json",
-    },
-    body: JSON.stringify(payload),
+    return { text: tail.text, truncated: tail.truncated, ...(tail.streamError ? { streamError: true } : {}) };
   });
-
-  if (resp.status === 204) {
-    await resp.body?.cancel();
-    return { ok: true, status: 204 };
-  }
-
-  const errorDetail = await readBoundedError(resp);
-  return {
-    ok: false,
-    status: resp.status,
-    errorDetail: `HTTP ${resp.status}${errorDetail ? `: ${errorDetail}` : ""}`,
-  };
+}
+export function readResponseTailText(response: Response, maxBytes = LOG_CAP) {
+  return readResponseTailTextDetailed(response, maxBytes);
 }
 
-/**
- * GitHub `created_at` has 1-second precision and comes from a different clock than the
- * Worker, so a run created by our dispatch may appear to be up to ~1s "before" it.
- * Kept deliberately tiny so an older run (e.g. one triggered by `schedule` or a manual
- * click right before us) can never be mistaken for ours.
- */
+type RegexValidation = { ok: true; regex: RegExp } | { ok: false; reason: string };
+type RegexAtom = "plain" | "wildcard" | "complex";
+const wildClasses = new Set(["\\s\\S", "\\S\\s", "\\w\\W", "\\W\\w", "\\d\\D", "\\D\\d", "^"]);
+const reject = (reason: string): RegexValidation => ({ ok: false, reason });
+
+export function validateExtractRegex(pattern: unknown): RegexValidation {
+  if (pattern === undefined) return { ok: true, regex: /(?:)/i };
+  if (typeof pattern !== "string") return reject("Expected a string");
+  if (pattern.length > 256) return reject("Pattern exceeds 256 characters");
+  const src = pattern.trim();
+  if (!src) return { ok: true, regex: /(?:)/i };
+  let regex: RegExp;
+  try { regex = new RegExp(src, "i"); }
+  catch { return reject("Invalid regex syntax"); }
+
+  const groups: { complex: boolean; wide: boolean }[] = [];
+  let atom: RegexAtom | undefined, caret = false, variables = 0, wildcards = 0;
+  for (let i = 0; i < src.length;) {
+    const ch = src[i++]!, anchored = caret, parent = groups.length - 1;
+    caret = ch === "^";
+    if (ch === "\\") {
+      const rest = src.slice(i);
+      if (/^(?:[1-9]|k<)/.test(rest)) return reject("Backreferences are forbidden");
+      i += /^(?:u[\da-fA-F]{4}|x[\da-fA-F]{2}|c[A-Za-z])/.exec(rest)?.[0].length ?? 1;
+      atom = "plain";
+      continue;
+    }
+    if (ch === "[") {
+      const start = i;
+      while (i < src.length && src[i] !== "]") i += src[i] === "\\" ? 2 : 1;
+      atom = !anchored && wildClasses.has(src.slice(start, i)) ? "wildcard" : "plain";
+      if (parent >= 0 && atom === "wildcard") groups[parent]!.wide = true;
+      i++;
+      continue;
+    }
+    if (ch === "(") {
+      if (/^\?<?[=!]/.test(src.slice(i))) return reject("Lookarounds are forbidden");
+      groups.push({ complex: false, wide: false });
+      if (src.startsWith("?:", i)) i += 2;
+      else if (src.startsWith("?<", i)) i = src.indexOf(">", i + 2) + 1;
+    } else if (ch === ")") {
+      const { complex, wide } = groups.pop()!;
+      if (parent > 0) {
+        const outer = groups[parent - 1]!;
+        outer.complex ||= complex;
+        outer.wide ||= wide;
+      }
+      atom = complex ? "complex" : wide ? "wildcard" : "plain";
+      continue;
+    } else if (ch === "|") {
+      if (parent >= 0) groups[parent]!.complex = true;
+    } else if (ch !== "^" && ch !== "$") {
+      const q = atom && /^(?:[*+?]|\{(\d+)(?:,(\d*))?\})\??/.exec(src.slice(i - 1));
+      if (!q) {
+        atom = ch === "." && !anchored ? "wildcard" : "plain";
+        if (parent >= 0 && atom === "wildcard") groups[parent]!.wide = true;
+        continue;
+      }
+      const [, low, high] = q;
+      const min = low ? Number(low) : Number(ch === "+");
+      const max = low ? high === undefined ? min : high === "" ? Infinity : Number(high) : ch === "?" ? 1 : Infinity;
+      if (low && (min > 128 || (high !== "" && max > 128) || max < min)) return reject("Repetition bounds exceed the allowed range");
+      i += q[0].length - 1;
+      if (atom === "complex" && max > 1) return reject("Cannot repeat a group containing repetition or alternation");
+      if (parent >= 0) groups[parent]!.complex = true;
+      if (max > min) {
+        if (++variables > 3) return reject("Too many variable repetitions");
+        if (max > 1 && atom === "wildcard" && src[i] !== "$" && ++wildcards > 1) return reject("Too many unanchored wildcard repetitions");
+      }
+    }
+    atom = undefined;
+  }
+  return { ok: true, regex };
+}
+
+const runnerNoise = [
+  "[command]", "##[command]", "Current runner version:", "Prepare all required actions",
+  "Getting action download info", "Download action repository ", "Temporarily overriding HOME=",
+  "Adding repository directory to the temporary git global config",
+  "Deleting the contents of '/home/runner/work/", "(Use `node --trace-deprecation",
+  "Node.js 20 actions are deprecated", "Collecting ", "Downloading ", "Installing collected packages:",
+  "Successfully installed ", "Requirement already satisfied:", "开始推送到:", "使用代理：",
+  "Response status: OK", 'Response content: {"ok":true', "未配置 TG_BOT_TOKEN 或 TG_CHAT_ID，跳过通知",
+];
+const digestNoise = [
+  "应用目录：", "运行环境：", "运行结束", "FlowStart ", "FlowCompleted ",
+  "Cookie完整，不需要Set Cookie", "BiliBiliToolPro 开始运行",
+];
+
+interface CleanLogOptions { maxLines?: number; forDigest?: boolean; extractRegex?: string; maxRegexInspectChars?: number }
+export interface CleanLogResult { text: string; regexRejected?: boolean; truncated?: boolean }
+
+function cleanLogLines(raw: string, digest: boolean) {
+  const lines: string[] = [];
+  let count = 0, inGroup = false;
+  for (let start = 0; start < raw.length;) {
+    const nl = raw.indexOf("\n", start), end = nl < 0 ? raw.length : nl;
+    let line = raw.slice(start, Math.min(end, start + 4096)).replace(/^\uFEFF/, "")
+      .replace(/^(?:\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z\s*)+/, "")
+      .replace(/\x1b\[[0-9;]*[a-zA-Z]/g, "").trimEnd();
+    start = end + 1;
+    const group = line.startsWith("##[group]");
+    if (group || line.startsWith("##[endgroup]")) { inGroup = group; continue; }
+    if (line === "Post job cleanup." || line === "Cleaning up orphan processes") break;
+    if (inGroup && !line.startsWith("##[error]")) continue;
+    line = line.replace(/^\[\d{2}:\d{2}:\d{2}\s+(?:INF|INFO|DBG|WRN)\]\s*/, "");
+    const s = line.trim(), starts = (prefix: string) => s.startsWith(prefix);
+    if (!s || /^[0-9a-f]{40}$/i.test(s) || /^[━█▏▎▍▌▋▊▉\s0-9./]+(?:MB|kB|B)(?!\w)/.test(s) ||
+        runnerNoise.some(starts) || digest && (/^[=\-*_#]{3}.*[=\-*_#]{3}$/s.test(s) ||
+        s.includes("开源 by https://github.com/") || digestNoise.some(starts))) continue;
+    lines[count++ % 1000] = line.replace(/^##\[error\]\s*/, "❌ ");
+  }
+  const split = count % 1000;
+  return count > 1000 && split ? lines.slice(split).concat(lines.slice(0, split)) : lines;
+}
+
+export function extractCleanActionLogDetailed(rawLog: string, options: CleanLogOptions | number = {}, extractRegex?: string): CleanLogResult {
+  const opts = typeof options === "number" ? { maxLines: options, extractRegex } : options;
+  const max = Math.max(0, Math.floor(opts.maxLines ?? 20));
+  const lines = cleanLogLines(rawLog, Boolean(opts.forDigest));
+  const tail = (items: string[]) => max > 0 ? items.slice(-max).join("\n") : "";
+  const pattern = opts.extractRegex;
+  if (pattern === undefined) return { text: tail(lines) };
+  const check = validateExtractRegex(pattern);
+  if (!check.ok) {
+    const text = tail(lines);
+    const reason = typeof pattern === "string" ? "不符合安全正则规则" : "配置值必须为字符串";
+    return { text: `⚠️ extractRegex 已跳过（${reason}），以下为末尾日志：` + (text && "\n" + text), regexRejected: true };
+  }
+  if (!pattern.trim()) return { text: tail(lines) };
+  const matches: string[] = [];
+  const selected = () => tail(matches.length ? matches : lines);
+  let left = floorOr(opts.maxRegexInspectChars ?? SCAN_CAP, SCAN_CAP);
+  for (const line of lines) {
+    const view = line.slice(0, 512);
+    left -= view.length;
+    if (left < 0) {
+      const text = selected();
+      return { text: (text && text + "\n") + "…(日志扫描已达预算上限，保留已命中行)", truncated: true };
+    }
+    if (check.regex.test(view)) matches.push(line);
+  }
+  return { text: selected() };
+}
+
+export function extractCleanActionLog(rawLog: string, options: CleanLogOptions | number = 20, extractRegex?: string) {
+  return extractCleanActionLogDetailed(rawLog, options, extractRegex).text;
+}
+
+export type DispatchOutcome = "accepted" | "indeterminate" | "dispatch_failed";
+type DispatchResult = { outcome: DispatchOutcome; status?: number; error?: string; startedAtMs: number };
+const detail = (text: string, max: number) => text.replace(/\s+/g, " ").trim().slice(0, max);
+
+export async function dispatchWorkflowDetailed(params: DispatchRequest): Promise<DispatchResult> {
+  const startedAtMs = Date.now();
+  const fail = (e: unknown, outcome: DispatchOutcome) => ({ outcome, error: message(e), startedAtMs });
+  let url: string;
+  try { url = `${workflowUrl(params)}/dispatches`; }
+  catch (e) { return fail(e, "dispatch_failed"); }
+  return withApi<DispatchResult>(params, async api => {
+    const { ref, inputs } = params;
+    const r = await api.send(url, {
+      method: "POST", body: JSON.stringify({ ref, inputs: inputs && Object.keys(inputs).length ? inputs : undefined }),
+    });
+    const status = r.status;
+    if ([200, 201, 204].includes(status)) {
+      await api.cancel(r);
+      return { outcome: "accepted", status, startedAtMs };
+    }
+    const { text } = await readTail(r, 4096, api.signal).catch(() => ({ text: "" }));
+    const why = detail(text, 280);
+    const outcome = [400, 401, 403, 404, 422].includes(status) ? "dispatch_failed" : "indeterminate";
+    return { outcome, status, error: `HTTP ${status}${why ? `: ${why}` : ""}`, startedAtMs };
+  }).catch(e => fail(e, failure(e).budgetExhausted ? "dispatch_failed" : "indeterminate"));
+}
+
+export async function dispatchWorkflow(params: DispatchRequest): Promise<{ ok: boolean; status: number; errorDetail?: string }> {
+  const { outcome, status = 0, error } = await dispatchWorkflowDetailed(params);
+  return outcome === "accepted" ? { ok: true, status } : { ok: false, status, errorDetail: error };
+}
+
 export const DISPATCH_CLOCK_SKEW_MS = 2_000;
 
-/**
- * Result of looking up the run created by our `workflow_dispatch`:
- * - `found`: a run that is definitely ours.
- * - `none`:  GitHub answered successfully and there is no matching run yet.
- * - `error`: the lookup itself failed (5xx / rate limit / network) — callers must NOT
- *            treat this as "missing", otherwise they would re-dispatch and double-run.
- */
-export type RunLookupResult =
-  | { kind: "found"; run: GitHubWorkflowRun }
-  | { kind: "none" }
-  | { kind: "error"; status: number };
+export function workflowRunMatchesRef(run: ExtendedRun, ref: string, strictUnknown = false) {
+  if (!run.head_branch) return !strictUnknown && !ref.startsWith("refs/tags/");
+  return run.head_branch === ref || run.head_branch === ref.replace(/^refs\/(?:heads|tags)\//, "");
+}
 
-export async function findMatchingWorkflowRun(params: {
-  pat: string;
-  repo: string;
-  workflow: string;
-  ref: string;
-  dispatchedAtIso: string;
-  /** Run IDs already attributed to other tracked items (never match them twice). */
-  excludeRunIds?: ReadonlySet<number>;
+type RunsRequest = WorkflowRequest & { ref?: string; strictUnknown?: boolean };
+type RunsList = { ok: boolean; runs: ExtendedRun[]; pageTruncated: boolean; error?: string };
+type RunsPage = RunsList & { status?: number; budgetExhausted?: boolean };
+
+function readRunsPage(params: RunsRequest, perPage: number, dispatchOnly = false): Promise<RunsPage> {
+  return withApi(params, async api => {
+    const { ref } = params;
+    const branch = ref && !ref.startsWith("refs/tags/") ? `&branch=${encodeURIComponent(ref.replace(/^refs\/heads\//, ""))}` : "";
+    const event = dispatchOnly ? "&event=workflow_dispatch" : "";
+    const url = `${workflowUrl(params)}/runs?per_page=${perPage}${event}${branch}`;
+    const runs = (await api.json<{ workflow_runs?: ExtendedRun[] }>(url))?.workflow_runs;
+    if (!Array.isArray(runs)) throw new Error("Invalid GitHub workflow runs response");
+    return { ok: true, runs, pageTruncated: runs.length >= 100 };
+  }).catch(e => ({ ok: false, runs: [], pageTruncated: false, error: message(e), ...failure(e) }));
+}
+
+export function listWorkflowRunsDetailed(params: RunsRequest, dispatchOnly = false) {
+  return readRunsPage(params, 100, dispatchOnly);
+}
+export async function listWorkflowRuns(params: RunsRequest): Promise<RunsList> {
+  const { ok, runs, pageTruncated, error } = await listWorkflowRunsDetailed(params);
+  return { ok, runs, pageTruncated, ...(error === undefined ? {} : { error }) };
+}
+
+export type RunLookupResult = { kind: "found"; run: GitHubWorkflowRun } | { kind: "none" } | { kind: "error"; status: number };
+
+export async function findMatchingWorkflowRun(params: WorkflowRequest & {
+  ref: string; dispatchedAtIso: string; excludeRunIds?: ReadonlySet<number>;
 }): Promise<RunLookupResult> {
-  const { owner, name } = parseRepoSlug(params.repo);
-  const dispatchedMs = Date.parse(params.dispatchedAtIso);
-  const sinceMs = Math.max(0, dispatchedMs - DISPATCH_CLOCK_SKEW_MS);
-  const sinceIso = new Date(sinceMs).toISOString().replace(/\.\d{3}Z$/, "Z");
-
-  const url =
-    `${GITHUB_API_BASE}/repos/${owner}/${name}/actions/workflows/${encodeURIComponent(params.workflow)}/runs` +
-    `?per_page=20&event=workflow_dispatch&created=${encodeURIComponent(`>=${sinceIso}`)}`;
-
-  let resp: Response;
-  try {
-    resp = await fetch(url, { headers: buildGitHubHeaders(params.pat) });
-  } catch {
-    return { kind: "error", status: 0 };
-  }
-
-  if (!resp.ok) {
-    await resp.body?.cancel();
-    return { kind: "error", status: resp.status };
-  }
-
-  const data = (await resp.json()) as { workflow_runs?: GitHubWorkflowRun[] };
-  const candidates = (data.workflow_runs ?? []).filter(
-    (run) =>
-      run.event === "workflow_dispatch" &&
-      (!run.head_branch || run.head_branch === params.ref) &&
-      Date.parse(run.created_at) >= sinceMs &&
-      !params.excludeRunIds?.has(run.id),
-  );
-
-  if (candidates.length === 0) {
-    return { kind: "none" };
-  }
-
-  // GitHub lists newest first; take the OLDEST qualifying run so that back-to-back
-  // dispatches of the same workflow are attributed in order.
-  candidates.sort((a, b) => Date.parse(a.created_at) - Date.parse(b.created_at) || a.id - b.id);
-  return { kind: "found", run: candidates[0]! };
+  const start = Date.parse(params.dispatchedAtIso);
+  if (!Number.isFinite(start)) return { kind: "error", status: 0 };
+  const page = await listWorkflowRunsDetailed(params, true);
+  if (!page.ok) return { kind: "error", status: page.status ?? 0 };
+  const [hit] = page.runs.flatMap(run => {
+    const t = Date.parse(run.created_at);
+    return Number.isFinite(t) && t >= start - DISPATCH_CLOCK_SKEW_MS && run.event === "workflow_dispatch" &&
+      workflowRunMatchesRef(run, params.ref) && !params.excludeRunIds?.has(run.id) ? [{ run, t }] : [];
+  }).sort((a, b) => a.t - b.t || a.run.id - b.run.id);
+  return hit ? { kind: "found", run: hit.run } : { kind: "none" };
 }
 
-export async function getLatestWorkflowRun(params: {
-  pat: string;
-  repo: string;
-  workflow: string;
-}): Promise<GitHubWorkflowRun | null> {
-  const { owner, name } = parseRepoSlug(params.repo);
-  const url = `${GITHUB_API_BASE}/repos/${owner}/${name}/actions/workflows/${encodeURIComponent(params.workflow)}/runs?per_page=1`;
+type RunResult = { run: ExtendedRun | null; budgetExhausted?: boolean };
 
-  const resp = await fetch(url, {
-    headers: buildGitHubHeaders(params.pat),
-  });
-
-  if (!resp.ok) {
-    await resp.body?.cancel();
-    return null;
-  }
-
-  const data = (await resp.json()) as { workflow_runs?: GitHubWorkflowRun[] };
-  return data.workflow_runs?.[0] ?? null;
+export async function getLatestWorkflowRunDetailed(params: RunsRequest): Promise<RunResult & { pageTruncated?: boolean }> {
+  const { ref } = params;
+  const { runs, budgetExhausted, pageTruncated } = await readRunsPage(params, ref === undefined ? 1 : 100);
+  return { run: runs.find(r => ref === undefined || workflowRunMatchesRef(r, ref, params.strictUnknown)) ?? null, budgetExhausted, pageTruncated };
 }
 
-export async function getWorkflowRun(params: {
-  pat: string;
-  repo: string;
-  runId: number;
-}): Promise<GitHubWorkflowRun | null> {
-  const { owner, name } = parseRepoSlug(params.repo);
-  const url = `${GITHUB_API_BASE}/repos/${owner}/${name}/actions/runs/${params.runId}`;
-
-  const resp = await fetch(url, {
-    headers: buildGitHubHeaders(params.pat),
-  });
-
-  if (!resp.ok) {
-    await resp.body?.cancel();
-    return null;
-  }
-
-  return (await resp.json()) as GitHubWorkflowRun;
+export async function getLatestWorkflowRun(params: RunsRequest) {
+  return (await getLatestWorkflowRunDetailed(params)).run;
+}
+export async function getWorkflowRunDetailed(params: RunRequest): Promise<RunResult> {
+  return withApi(params, async api => {
+    const run = await api.json<ExtendedRun>(runUrl(params));
+    return { run: run && run.id === params.runId ? run : null };
+  }).catch(e => ({ run: null, budgetExhausted: failure(e).budgetExhausted }));
+}
+export async function getWorkflowRun(params: RunRequest) {
+  return (await getWorkflowRunDetailed(params)).run;
+}
+export async function rerunFailedJobs(params: RunRequest) {
+  return withApi(params, async api => await api.status(`${runUrl(params)}/rerun-failed-jobs`, "POST") === 201).catch(() => false);
 }
 
-export async function rerunFailedJobs(params: {
-  pat: string;
-  repo: string;
-  runId: number;
-}): Promise<boolean> {
-  const { owner, name } = parseRepoSlug(params.repo);
-  const url = `${GITHUB_API_BASE}/repos/${owner}/${name}/actions/runs/${params.runId}/rerun-failed-jobs`;
+type LogRequest = RunRequest & { maxLines: number; forDigest?: boolean; extractRegex?: string; expectedAttempt?: number };
+export type LogFetchState = "fetched" | "regexRejected" | "unavailable" | "deferred" | "error";
+export type RunLogResult = CleanLogResult & { logFetchState: LogFetchState; attemptMismatch?: boolean };
 
-  const resp = await fetch(url, {
-    method: "POST",
-    headers: buildGitHubHeaders(params.pat),
-  });
-  await resp.body?.cancel();
-  return resp.status === 201;
-}
-
-export async function fetchRunLogTail(params: {
-  pat: string;
-  repo: string;
-  runId: number;
-  maxLines: number;
-  forDigest?: boolean;
-  extractRegex?: string;
-}): Promise<string> {
-  const { owner, name } = parseRepoSlug(params.repo);
-  const jobsUrl = `${GITHUB_API_BASE}/repos/${owner}/${name}/actions/runs/${params.runId}/jobs?per_page=10`;
-
-  const jobsResp = await fetch(jobsUrl, {
-    headers: buildGitHubHeaders(params.pat),
-  });
-  if (!jobsResp.ok) {
-    await jobsResp.body?.cancel();
-    return "";
-  }
-
-  const jobsData = (await jobsResp.json()) as { jobs?: GitHubWorkflowJob[] };
-  const jobs = jobsData.jobs ?? [];
-  if (jobs.length === 0) {
-    return "";
-  }
-
-  const targetJob =
-    jobs.find((j) => j.conclusion === "failure" || j.conclusion === "timed_out") ??
-    jobs[jobs.length - 1];
-  if (!targetJob) return "";
-
-  const logEndpoint = `${GITHUB_API_BASE}/repos/${owner}/${name}/actions/jobs/${targetJob.id}/logs`;
-  const redirectResp = await fetch(logEndpoint, {
-    headers: buildGitHubHeaders(params.pat),
-    redirect: "manual",
-  });
-
-  let finalResp: Response;
-  if (
-    redirectResp.status >= 300 &&
-    redirectResp.status < 400 &&
-    redirectResp.headers.get("Location")
-  ) {
-    const signedBlobUrl = redirectResp.headers.get("Location")!;
-    await redirectResp.body?.cancel();
-    finalResp = await fetch(signedBlobUrl, {
-      headers: { "User-Agent": USER_AGENT },
-    });
-  } else {
-    finalResp = redirectResp;
-  }
-
-  if (!finalResp.ok) {
-    await finalResp.body?.cancel();
-    return "";
-  }
-
-  const { text } = await readResponseTailText(finalResp, DEFAULT_MAX_LOG_BYTES);
-  return extractCleanActionLog(text, {
-    maxLines: params.maxLines,
-    forDigest: params.forDigest,
-    extractRegex: params.extractRegex,
-  });
-}
-
-export async function ensureWorkflowActive(params: {
-  pat: string;
-  repo: string;
-  workflow: string;
-}): Promise<{
-  repo: string;
-  workflow: string;
-  previousState: string;
-  reEnabled: boolean;
-  failed: boolean;
-  subrequestsUsed: number;
-}> {
-  const { owner, name } = parseRepoSlug(params.repo);
-  const baseUrl = `${GITHUB_API_BASE}/repos/${owner}/${name}/actions/workflows/${encodeURIComponent(params.workflow)}`;
-
-  let infoResp: Response;
-  try {
-    infoResp = await fetch(baseUrl, {
-      headers: buildGitHubHeaders(params.pat),
-    });
-  } catch {
+export async function fetchRunLogTailDetailed(params: LogRequest): Promise<RunLogResult> {
+  return withApi<RunLogResult>(params, async api => {
+    const data = await api.json<{ jobs?: GitHubWorkflowJob[] }>(`${runUrl(params)}/jobs?per_page=10`);
+    const jobs = data.jobs ?? [];
+    if (params.expectedAttempt !== undefined) {
+      for (const job of jobs) {
+        const observedAttempt = (job as GitHubWorkflowJob & { run_attempt?: unknown }).run_attempt;
+        if (typeof observedAttempt === "number" && Number.isInteger(observedAttempt) && observedAttempt !== params.expectedAttempt) {
+          return { text: "", logFetchState: "deferred", attemptMismatch: true };
+        }
+      }
+    }
+    const job = jobs.find(j => j.conclusion === "failure" || j.conclusion === "timed_out") ?? jobs[jobs.length - 1];
+    if (!job) return { text: "", logFetchState: "unavailable" };
+    const url = `${actionsUrl(params.repo)}/jobs/${encodeURIComponent(String(job.id))}/logs`;
+    const r = await api.send(url, { signedLog: true });
+    await api.check(r);
+    const tail = await readTail(r, LOG_CAP, api.signal);
+    if (tail.sizeExceeded) {
+      return {
+        text: "⚠️ 日志流超过 16 MiB 安全读取上限，未获取完整末尾日志。",
+        truncated: true,
+        logFetchState: "error",
+      };
+    }
+    const cleaned = extractCleanActionLogDetailed(tail.text, params);
     return {
-      repo: params.repo,
-      workflow: params.workflow,
-      previousState: "network_error",
-      reEnabled: false,
-      failed: true,
-      subrequestsUsed: 1,
+      ...cleaned,
+      truncated: cleaned.truncated || tail.truncated || undefined,
+      logFetchState: tail.streamError || api.signal.aborted
+        ? "error"
+        : cleaned.regexRejected ? "regexRejected" : "fetched",
     };
-  }
-  if (!infoResp.ok) {
-    await infoResp.body?.cancel();
-    return {
-      repo: params.repo,
-      workflow: params.workflow,
-      previousState: `http_${infoResp.status}`,
-      reEnabled: false,
-      failed: true,
-      subrequestsUsed: 1,
-    };
-  }
+  }).catch((e): RunLogResult => {
+    const { status, budgetExhausted } = failure(e);
+    return { text: "", logFetchState: budgetExhausted ? "deferred" : status === 404 || status === 410 ? "unavailable" : "error" };
+  });
+}
+export async function fetchRunLogTail(params: LogRequest) {
+  return (await fetchRunLogTailDetailed(params)).text;
+}
+export async function enableWorkflow(params: WorkflowRequest) {
+  return withApi(params, api => api.enable(params)).then(() => true, () => false);
+}
 
-  const info = (await infoResp.json()) as GitHubWorkflowInfo;
-  if (info.state !== "disabled_inactivity") {
-    return {
-      repo: params.repo,
-      workflow: params.workflow,
-      previousState: info.state,
-      reEnabled: false,
-      failed: false,
-      subrequestsUsed: 1,
-    };
-  }
+type WorkflowActivationResult = {
+  repo: string; workflow: string; previousState: string; reEnabled: boolean; failed: boolean; subrequestsUsed: number;
+};
 
-  let enableResp: Response;
-  try {
-    enableResp = await fetch(`${baseUrl}/enable`, {
-      method: "PUT",
-      headers: buildGitHubHeaders(params.pat),
-    });
-  } catch {
-    return {
-      repo: params.repo,
-      workflow: params.workflow,
-      previousState: info.state,
-      reEnabled: false,
-      failed: true,
-      subrequestsUsed: 2,
-    };
-  }
-  await enableResp.body?.cancel();
-
-  const ok = enableResp.status === 204;
-  return {
-    repo: params.repo,
-    workflow: params.workflow,
-    previousState: info.state,
-    reEnabled: ok,
-    failed: !ok,
-    subrequestsUsed: 2,
+export async function ensureWorkflowActiveDetailed(params: WorkflowRequest & { canEnable?: () => Promise<boolean> }):
+  Promise<WorkflowActivationResult & { systemic: boolean; deferred: boolean }> {
+  let used = 0;
+  const parent = params.budget;
+  const budget: SubrequestBudget = {
+    deadlineMs: parent?.deadlineMs, remaining: () => parent?.remaining() ?? Infinity, used: () => used,
+    tryConsume(n = 1) {
+      if (parent && !parent.tryConsume(n)) return false;
+      used += n;
+      return true;
+    },
   };
+  const req = { ...params, budget };
+  let previousState = "network_error", reEnabled = false, failed = false, systemic = false, deferred = false;
+  try {
+    await withApi(req, async api => {
+      const info = await api.json<GitHubWorkflowInfo>(workflowUrl(params));
+      if (!info || typeof info.state !== "string") throw new Error("Invalid GitHub workflow response");
+      previousState = info.state;
+      if (previousState === "disabled_inactivity" && (!params.canEnable || await params.canEnable())) {
+        await api.enable(req);
+        reEnabled = true;
+      }
+    });
+  } catch (e) {
+    const { status, budgetExhausted } = failure(e);
+    deferred = budgetExhausted;
+    failed = !deferred;
+    systemic = failed && (status === 0 || status === 401 || status === 429 || status >= 500);
+    if (previousState === "network_error" && status) previousState = `http_${status}`;
+  }
+  return { repo: params.repo, workflow: params.workflow, previousState, reEnabled, failed, subrequestsUsed: used, systemic, deferred };
 }
 
-export async function verifyGitHubPat(
-  pat: string,
-): Promise<{ ok: boolean; login?: string; error?: string }> {
-  const resp = await fetch(`${GITHUB_API_BASE}/user`, {
-    headers: buildGitHubHeaders(pat),
-  });
-  if (resp.ok) {
-    const user = (await resp.json()) as { login?: string };
-    return { ok: true, login: user.login || "github-user" };
-  }
-  await resp.body?.cancel();
-  // Fine-grained PATs without Account profile read still succeed on /user/repos
-  const repoProbe = await fetch(`${GITHUB_API_BASE}/user/repos?per_page=1`, {
-    headers: buildGitHubHeaders(pat),
-  });
-  if (repoProbe.ok) {
-    const repos = (await repoProbe.json()) as Array<{ owner?: { login?: string } }>;
-    return { ok: true, login: repos[0]?.owner?.login || "fine-grained-pat" };
-  }
-  const detail = await readBoundedError(repoProbe, 120);
-  return { ok: false, error: `HTTP ${repoProbe.status} ${detail}`.trim() };
+export async function ensureWorkflowActive(params: WorkflowRequest): Promise<WorkflowActivationResult> {
+  const { systemic: _systemic, deferred, ...result } = await ensureWorkflowActiveDetailed(params);
+  return { ...result, failed: result.failed || deferred };
+}
+
+export async function verifyGitHubPat(pat: string, budget?: SubrequestBudget): Promise<{ ok: boolean; login?: string; error?: string }> {
+  return withApi({ pat, budget }, async api => {
+    const r = await api.send(`${API}/user`);
+    if (r.ok) return { ok: true, login: (await api.read<{ login?: string }>(r)).login || "github-user" };
+    await api.cancel(r);
+    const probe = await api.send(`${API}/user/repos?per_page=1`);
+    if (probe.ok) {
+      const repos = await api.read<Array<{ owner?: { login?: string } }>>(probe);
+      return { ok: true, login: repos[0]?.owner?.login || "fine-grained-pat" };
+    }
+    const { text } = await readTail(probe, 4096, api.signal);
+    return { ok: false, error: `HTTP ${probe.status} ${detail(text, 120)}`.trim() };
+  }).catch(e => ({ ok: false, error: message(e) }));
+}
+
+export async function listWorkflows(params: RepoRequest) {
+  return withApi(params, api => api.workflows(params.repo)).catch(() => []);
 }
 
 export interface DiscoverWorkflowsResult {
-  candidates: DiscoveredWorkflowCandidate[];
-  page: number;
-  perPage: number;
-  scannedRepos: number;
-  hasMore: boolean;
-  nextPage: number | null;
+  candidates: DiscoveredWorkflowCandidate[]; page: number; perPage: number;
+  scannedRepos: number; hasMore: boolean; nextPage: number | null;
 }
 
-/**
- * Scans one page of the authenticated user's repositories (sorted by most recently updated)
- * for GitHub Actions workflows. Capped at `perPage <= 18` so each page stays well below
- * Cloudflare Workers Free plan's 50-subrequest limit (`1 + perPage <= 19` fetches).
- */
-export async function discoverUserWorkflows(params: {
-  pat: string;
-  managedKeys: Set<string>;
-  page?: number;
-  perPage?: number;
-  /** Alias for `perPage` kept for backward compatibility. */
-  maxRepos?: number;
+const WORKFLOW_DIR = ".github/workflows/";
+
+export async function discoverUserWorkflows(params: GitHubRequest & {
+  managedKeys: Set<string>; page?: number; perPage?: number; maxRepos?: number;
 }): Promise<DiscoverWorkflowsResult> {
-  const page = Math.max(1, Math.floor(params.page ?? 1));
-  const perPage = Math.min(Math.max(Math.floor(params.perPage ?? params.maxRepos ?? 12), 1), 18);
-  const reposUrl = `${GITHUB_API_BASE}/user/repos?per_page=${perPage}&page=${page}&sort=updated&affiliation=owner`;
-  const reposResp = await fetch(reposUrl, {
-    headers: buildGitHubHeaders(params.pat),
-  });
-  if (!reposResp.ok) {
-    await reposResp.body?.cancel();
-    return {
-      candidates: [],
-      page,
-      perPage,
-      scannedRepos: 0,
-      hasMore: false,
-      nextPage: null,
-    };
-  }
-
-  const linkHeader = reposResp.headers.get("Link") ?? "";
-  const hasLinkHeader = linkHeader.length > 0;
-  const hasLinkNext = /<[^>]+>;\s*rel="next"/i.test(linkHeader);
-
-  const repos = (await reposResp.json()) as Array<{
-    full_name: string;
-    private: boolean;
-    default_branch?: string;
-  }>;
-
-  const hasMore = hasLinkHeader ? hasLinkNext : repos.length >= perPage;
-
-  const candidates: DiscoveredWorkflowCandidate[] = [];
-  for (const r of repos) {
-    const wfUrl = `${GITHUB_API_BASE}/repos/${r.full_name}/actions/workflows?per_page=10`;
-    let wfResp: Response;
+  const page = floorOr(params.page ?? 1, 1, 1);
+  const perPage = Math.min(18, floorOr(params.perPage ?? params.maxRepos ?? 12, 12, 1));
+  const effectiveBudget = params.budget ?? createBudget(38);
+  const url = `${API}/user/repos?per_page=${perPage}&page=${page}&sort=updated&affiliation=owner`;
+  type Repo = { full_name: string; private: boolean; default_branch?: string };
+  return withApi({ pat: params.pat, budget: effectiveBudget }, async api => {
+    let reposToScan: Repo[], hasMore: boolean;
     try {
-      wfResp = await fetch(wfUrl, {
-        headers: buildGitHubHeaders(params.pat),
-      });
-    } catch {
-      continue;
+      const r = await api.send(url);
+      const link = r.headers.get("Link") ?? "";
+      const repos = await api.read<Repo[]>(r);
+      if (!Array.isArray(repos)) throw new Error("Invalid repository list");
+      reposToScan = repos.slice(0, perPage);
+      if (reposToScan.some(repo => typeof repo?.full_name !== "string")) throw new Error("Invalid repository list");
+      hasMore = repos.length > perPage || (link ? /<[^>]+>;\s*rel="next"/i.test(link) : repos.length === perPage);
+    } catch (e) {
+      throw new Error(`GitHub /user/repos request failed: ${message(e)}`);
     }
-    if (!wfResp.ok) {
-      await wfResp.body?.cancel();
-      continue;
+    const managed = new Set(Array.from(params.managedKeys, key => {
+      const i = key.indexOf("#");
+      return i < 0 ? key : key.slice(0, i).toLowerCase() + key.slice(i);
+    }));
+    const seen = new Set<string>(), candidates: DiscoveredWorkflowCandidate[] = [];
+    for (const repo of reposToScan) {
+      const key = repo.full_name.toLowerCase();
+      if (seen.has(key)) continue;
+      if (api.signal.aborted || effectiveBudget.remaining() === 0) break;
+      seen.add(key);
+      const workflows = await api.workflows(repo.full_name).catch(() => []);
+      for (const workflow of workflows) {
+        if (!workflow.path?.startsWith(WORKFLOW_DIR)) continue;
+        const file = workflow.path.slice(WORKFLOW_DIR.length);
+        if (!file.endsWith(".yml") && !file.endsWith(".yaml")) continue;
+        try { validateWorkflowRef(file); } catch { continue; }
+        candidates.push({
+          repo: repo.full_name, repoPrivate: repo.private, workflowName: workflow.name || file, workflowFile: file,
+          defaultBranch: repo.default_branch || "main", alreadyManaged: managed.has(`${key}#${file}`),
+          likelyCi: /^(?:ci|tests?|release|publish|verify|codeql|lint|build|deploy|pages|empty-commit-keepalive)\.ya?ml$/i.test(file),
+        });
+      }
     }
-    const wfData = (await wfResp.json()) as { workflows?: GitHubWorkflowInfo[] };
-    for (const wf of wfData.workflows ?? []) {
-      if (!wf.path.startsWith(".github/workflows/")) continue;
-      const wfFile = wf.path.replace(".github/workflows/", "");
-      if (!wfFile.endsWith(".yml") && !wfFile.endsWith(".yaml")) continue;
-
-      const key = `${r.full_name}#${wfFile}`;
-      const likelyCi =
-        /^(?:ci|test|tests|release|publish|verify|codeql|lint|build|deploy|pages|empty-commit-keepalive)\.ya?ml$/i.test(
-          wfFile,
-        );
-      candidates.push({
-        repo: r.full_name,
-        repoPrivate: r.private,
-        workflowName: wf.name || wfFile,
-        workflowFile: wfFile,
-        defaultBranch: r.default_branch || "main",
-        alreadyManaged: params.managedKeys.has(key),
-        likelyCi,
-      });
-    }
-  }
-
-  return {
-    candidates,
-    page,
-    perPage,
-    scannedRepos: repos.length,
-    hasMore,
-    nextPage: hasMore ? page + 1 : null,
-  };
+    return { candidates, page, perPage, scannedRepos: seen.size, hasMore, nextPage: hasMore ? page + 1 : null };
+  });
 }
