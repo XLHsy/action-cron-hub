@@ -1,10 +1,10 @@
 import { applyAiConfigPlan, planConfigFromNaturalLanguage } from "./ai-config";
 import { CATALOG_CATEGORIES, RECOMMENDED_ACTIONS } from "./catalog";
-import { loadHubConfig, loadHubState, saveHubState } from "./config";
+import { ConfigValidationError, loadHubConfig, loadHubState, saveHubState, validateJobId } from "./config";
 import { readJsonBody, verifySecretToken } from "./crypto";
-import { discoverUserWorkflows, fetchRunLogTail, getLatestWorkflowRun } from "./github";
+import { discoverUserWorkflows, fetchRunLogTail } from "./github";
 import { handleGuideBotWebhook } from "./guide-bot";
-import { removeManagedJob, upsertManagedJob, upsertManagedJobsBatch } from "./job-store";
+import { removeManagedJob, replaceManagedConfig, upsertManagedJobWithResult, upsertManagedJobsBatchWithResult } from "./job-store";
 import {
   generateLiveDigestHtml,
   runKeepAliveSweep,
@@ -22,14 +22,14 @@ import {
   loadDynamicSettingsRaw,
   resolveEffectiveEnv,
 } from "./settings";
-import { handleTelegramWebhook, sendTelegramHtml } from "./telegram";
+import { findJobLogRun, handleTelegramWebhook, readManualBatchCounts, sendTelegramHtml } from "./telegram";
 import type { AiConfigPlan, AppEnv, JobConfig } from "./types";
 import { renderWebAppHtml } from "./ui";
 import { APP_VERSION } from "./version";
 
 const NO_STORE_HEADERS = { "Cache-Control": "no-store" };
 
-const HTML_SECURITY_HEADERS = {
+const HTML_HEADERS = {
   "Content-Type": "text/html; charset=utf-8",
   "Cache-Control": "no-store",
   "X-Content-Type-Options": "nosniff",
@@ -49,43 +49,49 @@ function readOptionalStringField(
   body: Record<string, unknown>,
   key: string,
 ): { ok: true; value: string | undefined } | { ok: false; error: string } {
-  const val = body[key];
-  if (val === undefined) return { ok: true, value: undefined };
-  if (typeof val !== "string") {
-    return { ok: false, error: `Field "${key}" must be a string` };
-  }
-  return { ok: true, value: val };
+  const value = body[key];
+  if (value === undefined) return { ok: true, value: undefined };
+  if (typeof value === "string") return { ok: true, value };
+  return { ok: false, error: `Field "${key}" must be a string` };
 }
 
 function readOptionalBooleanField(
   body: Record<string, unknown>,
   key: string,
 ): { ok: true; value: boolean | undefined } | { ok: false; error: string } {
-  const val = body[key];
-  if (val === undefined) return { ok: true, value: undefined };
-  if (typeof val !== "boolean") {
-    return { ok: false, error: `Field "${key}" must be a boolean` };
-  }
-  return { ok: true, value: val };
+  const value = body[key];
+  if (value === undefined) return { ok: true, value: undefined };
+  if (typeof value === "boolean") return { ok: true, value };
+  return { ok: false, error: `Field "${key}" must be a boolean` };
 }
 
 function readOptionalStringMapField(
   body: Record<string, unknown>,
   key: string,
 ): { ok: true; value: Record<string, string> | undefined } | { ok: false; error: string } {
-  const val = body[key];
-  if (val === undefined) return { ok: true, value: undefined };
-  if (!val || typeof val !== "object" || Array.isArray(val)) {
+  const value = body[key];
+  if (value === undefined) return { ok: true, value: undefined };
+  if (value === null || typeof value !== "object" || Array.isArray(value)) {
     return { ok: false, error: `Field "${key}" must be a string map object` };
   }
   const out: Record<string, string> = {};
-  for (const [k, v] of Object.entries(val as Record<string, unknown>)) {
-    if (typeof v !== "string") {
-      return { ok: false, error: `Field "${key}.${k}" must be a string` };
-    }
+  for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+    if (typeof v !== "string") return { ok: false, error: `Field "${key}.${k}" must be a string` };
     out[k] = v;
   }
   return { ok: true, value: out };
+}
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+function explicitStatus(error: unknown): unknown {
+  return error !== null && typeof error === "object" && "status" in error ? error.status : undefined;
+}
+
+function configWriteError(error: unknown): Response {
+  if (!(error instanceof ConfigValidationError)) throw error;
+  return Response.json({ error: error.message }, { status: 400 });
 }
 
 export default {
@@ -94,13 +100,12 @@ export default {
     const isGuideMode = env.BOT_MODE?.trim().toLowerCase() === "guide";
 
     try {
-      // 1. Visual Web Console & Zero-CLI Bootstrap Page
       if (
         request.method === "GET" &&
         (url.pathname === "/" || url.pathname === "/ui" || url.pathname === "/init")
       ) {
         return new Response(renderWebAppHtml(), {
-          headers: HTML_SECURITY_HEADERS,
+          headers: HTML_HEADERS,
         });
       }
 
@@ -120,7 +125,6 @@ export default {
         });
       }
 
-      // Public non-sensitive bootstrap status (enables zero-CLI setup wizard & Guide Bot health probe)
       if (request.method === "GET" && url.pathname === "/api/bootstrap/status") {
         if (isGuideMode) {
           return Response.json(
@@ -147,14 +151,12 @@ export default {
             ok: true,
             mode: "hub",
             ...status,
-            // Tells the setup page where to find the one-time token (never the token itself).
             setupTokenFrom: status.initialized ? undefined : getSetupTokenSource(env),
           },
           { headers: NO_STORE_HEADERS },
         );
       }
 
-      // Zero-CLI one-time bootstrap endpoint (requires the one-time setup token; permanently locks once initialized)
       if (request.method === "POST" && url.pathname === "/api/bootstrap") {
         if (isGuideMode) {
           return Response.json(
@@ -200,7 +202,6 @@ export default {
         });
       }
 
-      // 2. Telegram Bot Interactive Webhook (Guide Bot mode vs Personal Hub mode)
       if (request.method === "POST" && url.pathname === "/telegram/webhook") {
         if (isGuideMode) {
           return await handleGuideBotWebhook(request, env, ctx);
@@ -208,13 +209,12 @@ export default {
         return await handleTelegramWebhook(request, env, ctx);
       }
 
-      // 3. Authenticated Management APIs (`/api/*`)
       if (url.pathname.startsWith("/api/")) {
         if (isGuideMode) {
           return Response.json({ error: "Not available in guide mode" }, { status: 403 });
         }
 
-        // Fast-reject unauthorized calls before KV reads when static TRIGGER_SECRET is configured.
+        // Check the static key before reading KV.
         const staticTriggerSecret = env.TRIGGER_SECRET?.trim();
         if (staticTriggerSecret) {
           if (!(await checkBearerAuth(request, staticTriggerSecret))) {
@@ -222,12 +222,11 @@ export default {
           }
         }
 
-        // Keep read/auth resolution write-free (`allowMigration: false`) to prevent KV 429 on reads.
+        // Read-only settings resolution avoids KV 429s on reads.
         const effectiveEnv = await resolveEffectiveEnv(env, { allowMigration: false });
-        if (!staticTriggerSecret) {
-          if (!(await checkBearerAuth(request, effectiveEnv.TRIGGER_SECRET))) {
-            return Response.json({ error: "Unauthorized" }, { status: 401 });
-          }
+        const routeError = (error: unknown, status: number) => Response.json({ error }, { status });
+        if (!staticTriggerSecret && !(await checkBearerAuth(request, effectiveEnv.TRIGGER_SECRET))) {
+          return routeError("Unauthorized", 401);
         }
 
         if (request.method === "GET" && url.pathname === "/api/dashboard") {
@@ -241,29 +240,30 @@ export default {
           return Response.json({ ok: true, config, state });
         }
 
+        const boundedInt = (raw: string | null | undefined, fallback: number, min: number, max = Infinity) => {
+          const n = Number(raw || fallback);
+          return Number.isFinite(n) ? Math.min(max, Math.max(min, Math.floor(n))) : fallback;
+        };
         if (request.method === "GET" && url.pathname === "/api/discover") {
-          if (!effectiveEnv.GITHUB_PAT) {
-            return Response.json({ error: "尚未绑定 GITHUB_PAT" }, { status: 400 });
-          }
-          const rawPage = Number(url.searchParams.get("page") || "1");
-          const rawPerPage = Number(url.searchParams.get("perPage") || "15");
-          const page = Number.isFinite(rawPage) ? Math.max(1, Math.floor(rawPage)) : 1;
-          const perPage = Number.isFinite(rawPerPage)
-            ? Math.min(Math.max(Math.floor(rawPerPage), 1), 18)
-            : 15;
+          if (!effectiveEnv.GITHUB_PAT) return routeError("尚未绑定 GITHUB_PAT", 400);
+          const page = boundedInt(url.searchParams.get("page"), 1, 1);
+          const perPage = boundedInt(url.searchParams.get("perPage"), 15, 1, 18);
           const config = await loadHubConfig(effectiveEnv);
           const managedKeys = new Set<string>();
-          for (const j of config.jobs) {
-            managedKeys.add(`${j.repo}#${j.workflow}`);
-            managedKeys.add(`${j.repo.toLowerCase()}#${j.workflow}`);
+          for (const { repo, workflow } of config.jobs) {
+            managedKeys.add(`${repo}#${workflow}`).add(`${repo.toLowerCase()}#${workflow}`);
           }
-          const result = await discoverUserWorkflows({
-            pat: effectiveEnv.GITHUB_PAT,
-            managedKeys,
-            page,
-            perPage,
-          });
-          return Response.json({ ok: true, ...result });
+          try {
+            const result = await discoverUserWorkflows({
+              pat: effectiveEnv.GITHUB_PAT,
+              managedKeys,
+              page,
+              perPage,
+            });
+            return Response.json({ ok: true, ...result });
+          } catch (error) {
+            return Response.json({ ok: false, error: errorMessage(error) }, { status: 502 });
+          }
         }
 
         if (request.method === "POST" && url.pathname === "/api/ai/plan") {
@@ -272,11 +272,16 @@ export default {
           if (typeof bodyRes.data.prompt !== "string") {
             return Response.json({ error: "Missing string field `prompt`" }, { status: 400 });
           }
-          const plan = await planConfigFromNaturalLanguage(
-            bodyRes.data.prompt.trim(),
-            effectiveEnv,
-          );
-          return Response.json({ ok: true, plan });
+          if (bodyRes.data.prompt.length > 4096) {
+            return Response.json({ error: "请求超过 4096 字符，请拆分操作。" }, { status: 400 });
+          }
+          try {
+            const plan = await planConfigFromNaturalLanguage(bodyRes.data.prompt.trim(), effectiveEnv);
+            return Response.json({ ok: true, plan });
+          } catch (error) {
+            if (explicitStatus(error) !== 400) throw error;
+            return Response.json({ error: errorMessage(error) }, { status: 400 });
+          }
         }
 
         if (request.method === "POST" && url.pathname === "/api/ai/apply") {
@@ -286,36 +291,28 @@ export default {
           if (!planRaw || typeof planRaw !== "object" || Array.isArray(planRaw)) {
             return Response.json({ error: "Missing `plan` object" }, { status: 400 });
           }
-          const applied = await applyAiConfigPlan(effectiveEnv, planRaw as AiConfigPlan);
-          return Response.json({ ok: true, ...applied });
+          if (!("actions" in planRaw) || !Array.isArray(planRaw.actions)) {
+            return Response.json({ error: "Missing `plan.actions` array" }, { status: 400 });
+          }
+          try {
+            const applied = await applyAiConfigPlan(effectiveEnv, planRaw as AiConfigPlan);
+            return Response.json({ ok: true, ...applied });
+          } catch (error) {
+            const status = explicitStatus(error);
+            if (status !== 400 && status !== 409) throw error;
+            return Response.json({ error: errorMessage(error) }, { status });
+          }
         }
 
         if (request.method === "GET" && url.pathname === "/api/logs") {
           const jobId = url.searchParams.get("jobId")?.trim() || "";
-          const rawLinesParam = url.searchParams.get("lines");
-          const parsedLines =
-            rawLinesParam !== null && rawLinesParam.trim() !== ""
-              ? Number(rawLinesParam)
-              : 25;
-          const lines = Number.isFinite(parsedLines)
-            ? Math.min(Math.max(Math.floor(parsedLines), 5), 60)
-            : 25;
+          const lines = boundedInt(url.searchParams.get("lines")?.trim(), 25, 5, 60);
           const config = await loadHubConfig(effectiveEnv);
-          const job = config.jobs.find((j) => j.id === jobId);
-          if (!job) {
-            return Response.json({ error: `Job "${jobId}" not found` }, { status: 404 });
-          }
-          if (!effectiveEnv.GITHUB_PAT) {
-            return Response.json({ error: "尚未绑定 GITHUB_PAT" }, { status: 400 });
-          }
-          const run = await getLatestWorkflowRun({
-            pat: effectiveEnv.GITHUB_PAT,
-            repo: job.repo,
-            workflow: job.workflow,
-          });
-          if (!run) {
-            return Response.json({ ok: true, runId: null, log: "" });
-          }
+          const job = config.jobs.find(j => j.id === jobId);
+          if (!job) return routeError(`Job "${jobId}" not found`, 404);
+          if (!effectiveEnv.GITHUB_PAT) return routeError("尚未绑定 GITHUB_PAT", 400);
+          const { run, note } = await findJobLogRun(effectiveEnv.GITHUB_PAT, config, job, await loadHubState(effectiveEnv));
+          if (!run) return Response.json({ ok: true, runId: null, log: "", note });
           const log = await fetchRunLogTail({
             pat: effectiveEnv.GITHUB_PAT,
             repo: job.repo,
@@ -334,37 +331,27 @@ export default {
         }
 
         if (request.method === "POST" && url.pathname === "/api/trigger") {
-          const bodyRes = await readJsonBody(request, {
-            maxBytes: 32 * 1024,
-            allowEmpty: true,
-          });
+          const bodyRes = await readJsonBody(request, { maxBytes: 32 * 1024, allowEmpty: true });
           if (!bodyRes.ok) return bodyRes.response;
-
           const jobIdField = readOptionalStringField(bodyRes.data, "jobId");
-          if (!jobIdField.ok) {
-            return Response.json({ error: jobIdField.error }, { status: 400 });
-          }
+          if (!jobIdField.ok) return routeError(jobIdField.error, 400);
           const inputsField = readOptionalStringMapField(bodyRes.data, "inputs");
-          if (!inputsField.ok) {
-            return Response.json({ error: inputsField.error }, { status: 400 });
-          }
+          if (!inputsField.ok) return routeError(inputsField.error, 400);
 
           const config = await loadHubConfig(effectiveEnv);
-          const targets = jobIdField.value
-            ? config.jobs.filter((j) => j.id === jobIdField.value)
-            : config.jobs.filter((j) => j.enabled !== false);
+          const targets = config.jobs.filter(j => jobIdField.value ? j.id === jobIdField.value : j.enabled !== false);
+          if (!targets.length) return routeError("No matching jobs found", 404);
 
-          if (targets.length === 0) {
-            return Response.json({ error: "No matching jobs found" }, { status: 404 });
-          }
-
-          const res = await triggerManualBatch({
-            env: effectiveEnv,
-            jobs: targets,
-            source: "http",
-            extraInputs: inputsField.value,
-          });
-          return Response.json(res, { status: res.ok ? 200 : 502 });
+          const limit = effectiveEnv.TG_BOT_TOKEN && effectiveEnv.TG_CHAT_ID ? 35 : 40;
+          const dispatchTargets = targets.slice(0, limit);
+          const overflow = targets.length - dispatchTargets.length;
+          const options = {
+            env: effectiveEnv, jobs: dispatchTargets, source: "http" as const,
+            extraInputs: inputsField.value, subrequestLimit: limit,
+          } satisfies Parameters<typeof triggerManualBatch>[0] & { subrequestLimit: number };
+          const res = await triggerManualBatch(options);
+          const counts = readManualBatchCounts(res, { total: targets.length, overflow, hasPat: !!effectiveEnv.GITHUB_PAT });
+          return Response.json({ ...res, ...counts }, { status: res.ok ? 200 : 502 });
         }
 
         if (request.method === "POST" && url.pathname === "/api/toggle") {
@@ -374,7 +361,12 @@ export default {
           if (!jobIdField.ok) {
             return Response.json({ error: jobIdField.error }, { status: 400 });
           }
-          const targetId = jobIdField.value?.trim() || "";
+          let targetId: string;
+          try {
+            targetId = validateJobId(jobIdField.value);
+          } catch (error) {
+            return configWriteError(error);
+          }
           const config = await loadHubConfig(effectiveEnv);
           if (!config.jobs.some((j) => j.id === targetId)) {
             return Response.json({ error: "Job not found" }, { status: 404 });
@@ -382,14 +374,8 @@ export default {
 
           const state = await loadHubState(effectiveEnv);
           const set = new Set(state.pausedJobs);
-          let paused = false;
-          if (set.has(targetId)) {
-            set.delete(targetId);
-            paused = false;
-          } else {
-            set.add(targetId);
-            paused = true;
-          }
+          const paused = !set.delete(targetId);
+          if (paused) set.add(targetId);
           state.pausedJobs = Array.from(set);
           await saveHubState(effectiveEnv, state);
           return Response.json({ ok: true, jobId: targetId, paused });
@@ -399,41 +385,63 @@ export default {
           const bodyRes = await readJsonBody(request, { maxBytes: 32 * 1024 });
           if (!bodyRes.ok) return bodyRes.response;
           try {
-            const nextConfig = await upsertManagedJob(
+            const { config, jobIds } = await upsertManagedJobWithResult(
               effectiveEnv,
               bodyRes.data as unknown as JobConfig,
             );
-            return Response.json({ ok: true, config: nextConfig });
-          } catch (err) {
-            return Response.json(
-              { error: err instanceof Error ? err.message : String(err) },
-              { status: 400 },
-            );
+            return Response.json({ ok: true, config, jobId: jobIds[0] });
+          } catch (error) {
+            return configWriteError(error);
           }
         }
 
         if (request.method === "POST" && url.pathname === "/api/jobs/batch") {
           const bodyRes = await readJsonBody(request, { maxBytes: 256 * 1024 });
           if (!bodyRes.ok) return bodyRes.response;
-          const jobs = bodyRes.data.jobs;
-          if (!Array.isArray(jobs) || jobs.length === 0) {
+          const { jobs, mode = "discover", title, timezone } = bodyRes.data;
+          if (mode !== "discover" && mode !== "restore") {
+            return Response.json({ error: "mode 必须是 discover 或 restore" }, { status: 400 });
+          }
+          if (!Array.isArray(jobs) || (mode === "discover" && jobs.length === 0)) {
             return Response.json({ error: "请选择至少 1 个要纳管的仓库工作流" }, { status: 400 });
           }
           try {
-            const nextConfig = await upsertManagedJobsBatch(
+            if (mode === "restore") {
+              if (title !== undefined && typeof title !== "string") {
+                return Response.json({ ok: false, error: "title must be a string" }, { status: 400 });
+              }
+              if (timezone !== undefined && typeof timezone !== "string") {
+                return Response.json({ ok: false, error: "timezone must be a string" }, { status: 400 });
+              }
+              const current = await loadHubConfig(effectiveEnv).catch(err => {
+                if (!(err instanceof SyntaxError || err instanceof ConfigValidationError)) throw err;
+                return { title: "", timezone: effectiveEnv.DEFAULT_TIMEZONE || "Asia/Shanghai", jobs: [] };
+              });
+              const config = await replaceManagedConfig(effectiveEnv, {
+                title: title ?? current.title,
+                timezone: timezone ?? current.timezone,
+                jobs: jobs as JobConfig[],
+              });
+              return Response.json({
+                ok: true,
+                importedCount: jobs.length,
+                config,
+                importedIds: config.jobs.map(j => j.id),
+              });
+            }
+            const { config, jobIds } = await upsertManagedJobsBatchWithResult(
               effectiveEnv,
               jobs as JobConfig[],
+              { mode: "discover" },
             );
             return Response.json({
               ok: true,
               importedCount: jobs.length,
-              config: nextConfig,
+              config,
+              importedIds: jobIds,
             });
-          } catch (err) {
-            return Response.json(
-              { error: err instanceof Error ? err.message : String(err) },
-              { status: 400 },
-            );
+          } catch (error) {
+            return configWriteError(error);
           }
         }
 
@@ -495,7 +503,12 @@ export default {
         }
 
         if (request.method === "DELETE" && url.pathname === "/api/jobs") {
-          const jobId = url.searchParams.get("jobId")?.trim() || "";
+          let jobId: string;
+          try {
+            jobId = validateJobId(url.searchParams.get("jobId"));
+          } catch (error) {
+            return configWriteError(error);
+          }
           const res = await removeManagedJob(effectiveEnv, jobId);
           if (!res.removed) {
             return Response.json({ error: "Job not found" }, { status: 404 });
@@ -522,12 +535,16 @@ export default {
             Date.now(),
             Boolean(forceField.value),
           );
+          let telegramSent: boolean | undefined;
           if (sendToTelegramField.value) {
-            await sendTelegramHtml(effectiveEnv, html);
+            try {
+              telegramSent = await sendTelegramHtml(effectiveEnv, html);
+            } catch {
+              telegramSent = false;
+            }
           }
-          return Response.json({ ok: true, html });
+          return Response.json({ ok: true, html, ...(sendToTelegramField.value ? { telegramSent } : {}) });
         }
-
         if (request.method === "POST" && url.pathname === "/api/keepalive") {
           const bodyRes = await readJsonBody(request, {
             maxBytes: 8 * 1024,
