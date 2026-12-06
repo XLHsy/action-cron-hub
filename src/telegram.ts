@@ -8,7 +8,12 @@ import {
   saveHubState,
 } from "./config";
 import { formatLocalDateTime } from "./cron";
-import { isSensitiveSecretInput, verifySecretToken } from "./crypto";
+import {
+  isSensitiveSecretInput,
+  readJsonBody,
+  sanitizeHttpsUrl,
+  verifySecretToken,
+} from "./crypto";
 import {
   discoverUserWorkflows,
   fetchRunLogTail,
@@ -28,8 +33,11 @@ import {
   triggerManualBatch,
 } from "./scheduler";
 import {
+  applyPendingLegacyMigration,
+  deleteBootstrapSetupTokenBestEffort,
   encryptSecretValue,
   loadDynamicSettings,
+  loadDynamicSettingsRaw,
   loadWizardSession,
   resolveEffectiveEnv,
   saveDynamicSettings,
@@ -45,8 +53,16 @@ import type {
   TelegramCallbackQuery,
   TelegramInlineKeyboardButton,
   TelegramInlineKeyboardMarkup,
-  TelegramUpdate,
+  TelegramUpdate as BaseTelegramUpdate,
 } from "./types";
+
+type TelegramUpdate = BaseTelegramUpdate & {
+  message?: {
+    caption?: string;
+    entities?: Array<{ type?: string; url?: string }>;
+    caption_entities?: Array<{ type?: string; url?: string }>;
+  };
+};
 
 const TELEGRAM_MAX_CHUNK_CHARS = 3800;
 
@@ -193,8 +209,8 @@ async function deleteTelegramMessage(
   env: AppEnv,
   chatId: string,
   messageId: number,
-): Promise<void> {
-  if (!env.TG_BOT_TOKEN) return;
+): Promise<boolean> {
+  if (!env.TG_BOT_TOKEN) return false;
   try {
     const resp = await fetch(
       `https://api.telegram.org/bot${env.TG_BOT_TOKEN}/deleteMessage`,
@@ -204,10 +220,33 @@ async function deleteTelegramMessage(
         body: JSON.stringify({ chat_id: chatId, message_id: messageId }),
       },
     );
-    await resp.body?.cancel();
+    if (!resp.ok) {
+      await resp.body?.cancel().catch(() => {});
+      return false;
+    }
+    try {
+      const data = (await resp.json()) as { ok?: unknown; result?: unknown };
+      return data.ok === true && data.result === true;
+    } catch {
+      return false;
+    }
   } catch {
-    // Ignore if bot lacks delete permission in group chats
+    return false;
   }
+}
+
+function buildSecretInterceptedHtml(deleted: boolean): string {
+  const headline = deleted
+    ? "🛡️ <b>检测到疑似密钥消息，已自动删除并拦截！</b>"
+    : "🛡️ <b>检测到疑似密钥消息并已拦截，但机器人未能自动撤回该消息！</b>\n⚠️ 请<b>立即手动删除刚才那条消息</b>，如已发至群聊建议尽快吊销并重建该密钥。";
+  return [
+    headline,
+    "",
+    deleted
+      ? "当前配置向导会话已过期或未处于绑定步骤，为防止密钥被发送到 AI 模型，已自动销毁原消息。"
+      : "为防止密钥被发送到 AI 模型，本次请求已被拦截，不会转发给任何外部大模型。",
+    "如需绑定或更新 GitHub PAT / AI 密钥，请在私聊中点击下方进入配置向导：",
+  ].join("\n");
 }
 
 async function editOrSendTelegramPanel(params: {
@@ -287,19 +326,25 @@ function chunkButtons(
 function buildWebConsoleRow(
   workerOrigin: string | undefined,
   triggerSecret: string | undefined,
+  chatType?: string,
 ): TelegramInlineKeyboardButton[][] {
-  if (!workerOrigin || !workerOrigin.startsWith("https://")) {
+  const safeOrigin = sanitizeHttpsUrl(workerOrigin);
+  if (!safeOrigin) {
     return [];
   }
-  const url = triggerSecret
-    ? `${workerOrigin}/#key=${encodeURIComponent(triggerSecret)}`
-    : `${workerOrigin}/`;
+  const base = safeOrigin.replace(/\/+$/, "");
+  // Never leak `#key=...` into group/supergroup/channel inline buttons.
+  const url =
+    chatType === "private" && triggerSecret
+      ? `${base}/#key=${encodeURIComponent(triggerSecret)}`
+      : `${base}/`;
   return [[{ text: "🌐 打开可视化控制台 & 推荐签到广场", url }]];
 }
 
 function buildHomeKeyboard(
   workerOrigin?: string,
   triggerSecret?: string,
+  chatType?: string,
 ): TelegramInlineKeyboardMarkup {
   return {
     inline_keyboard: [
@@ -319,7 +364,7 @@ function buildHomeKeyboard(
         { text: "🌟 推荐签到库", callback_data: "rec:cat:all" },
         { text: "🤖 AI 一句话配置", callback_data: "wiz:ai_intro" },
       ],
-      ...buildWebConsoleRow(workerOrigin, triggerSecret),
+      ...buildWebConsoleRow(workerOrigin, triggerSecret, chatType),
     ],
   };
 }
@@ -468,7 +513,10 @@ async function renderHomeDashboardHtml(
       statusLabel = "已暂停定时";
       pausedCount += 1;
     } else if (latest) {
-      const timeStr = formatLocalDateTime(Date.parse(latest.finishedAt), defaultTz).slice(5);
+      const finishedMs = Date.parse(latest.finishedAt);
+      const timeStr = Number.isFinite(finishedMs)
+        ? formatLocalDateTime(finishedMs, defaultTz).slice(5)
+        : "未知时间";
       if (latest.status === "completed" && latest.conclusion === "success") {
         icon = "✅";
         statusLabel = `${timeStr} (${formatDurationSeconds(latest.durationSeconds)})`;
@@ -480,8 +528,9 @@ async function renderHomeDashboardHtml(
       }
     }
 
-    const titleHtml = latest?.htmlUrl
-      ? `<a href="${escapeHtml(latest.htmlUrl)}"><b>${escapeHtml(job.name)}</b></a>`
+    const safeLatestUrl = sanitizeHttpsUrl(latest?.htmlUrl);
+    const titleHtml = safeLatestUrl
+      ? `<a href="${escapeHtml(safeLatestUrl)}"><b>${escapeHtml(job.name)}</b></a>`
       : `<b>${escapeHtml(job.name)}</b>`;
 
     itemLines.push(
@@ -557,7 +606,10 @@ export function formatBatchDigestHtml(
     (i) => !(i.status === "completed" && i.conclusion === "success"),
   );
 
-  const batchSpanSec = Math.max(0, (nowMs - Date.parse(batch.createdAt)) / 1000);
+  const batchCreatedMs = Date.parse(batch.createdAt);
+  const batchSpanSec = Number.isFinite(batchCreatedMs)
+    ? Math.max(0, (nowMs - batchCreatedMs) / 1000)
+    : 0;
   const title = config.title || "📋 GitHub Actions 定时任务战报";
   const headerIcon = failed.length === 0 ? "✅" : "⚠️";
 
@@ -571,8 +623,9 @@ export function formatBatchDigestHtml(
     lines.push("", `❌ <b>异常或未完成（${failed.length}）</b>`);
     for (const item of failed) {
       const retryBadge = item.retryCount > 0 ? ` · 已重试 ${item.retryCount} 次` : "";
-      const nameHtml = item.htmlUrl
-        ? `<a href="${escapeHtml(item.htmlUrl)}"><b>${escapeHtml(item.jobName)}</b></a>`
+      const safeItemUrl = sanitizeHttpsUrl(item.htmlUrl);
+      const nameHtml = safeItemUrl
+        ? `<a href="${escapeHtml(safeItemUrl)}"><b>${escapeHtml(item.jobName)}</b></a>`
         : `<b>${escapeHtml(item.jobName)}</b>`;
       lines.push(`• ❌ ${nameHtml} — <code>${describeFailureReason(item)}${retryBadge}</code>`);
 
@@ -591,8 +644,9 @@ export function formatBatchDigestHtml(
       if (item.retryCount > 0) badges.push("重试恢复");
       if (item.redeliverCount > 0) badges.push("漏跑补发");
 
-      const nameHtml = item.htmlUrl
-        ? `<a href="${escapeHtml(item.htmlUrl)}"><b>${escapeHtml(item.jobName)}</b></a>`
+      const safeItemUrl = sanitizeHttpsUrl(item.htmlUrl);
+      const nameHtml = safeItemUrl
+        ? `<a href="${escapeHtml(safeItemUrl)}"><b>${escapeHtml(item.jobName)}</b></a>`
         : `<b>${escapeHtml(item.jobName)}</b>`;
       lines.push(`• ✅ ${nameHtml} <code>(${badges.join(" · ")})</code>`);
 
@@ -683,12 +737,19 @@ async function renderJobLogCard(params: {
         : `❌ ${latestRun.conclusion ?? "failed"}`
       : `⏳ ${latestRun.status}`;
 
-  const timeStr = formatLocalDateTime(Date.parse(latestRun.created_at), params.defaultTz);
+  const createdMs = Date.parse(latestRun.created_at);
+  const timeStr = Number.isFinite(createdMs)
+    ? formatLocalDateTime(createdMs, params.defaultTz)
+    : "未知时间";
   const bodyText = logTail || "（暂无可提取的标准输出日志，可能仍在排队启动中）";
+  const safeRunUrl = sanitizeHttpsUrl(latestRun.html_url);
+  const runLinkHtml = safeRunUrl
+    ? `<a href="${escapeHtml(safeRunUrl)}">Run #${latestRun.id}</a>`
+    : `Run #${latestRun.id}`;
 
   const html = [
     `📜 <b>${escapeHtml(params.job.name)}</b> 最近运行日志`,
-    `🔗 <a href="${escapeHtml(latestRun.html_url)}">Run #${latestRun.id}</a> · <code>${escapeHtml(statusBadge)}</code> · <code>${timeStr}</code>`,
+    `🔗 ${runLinkHtml} · <code>${escapeHtml(statusBadge)}</code> · <code>${timeStr}</code>`,
     buildSafePreBlock(bodyText, 2800),
   ].join("\n");
 
@@ -699,6 +760,7 @@ function renderCatalogCategoryView(
   catKey: string,
   workerOrigin?: string,
   triggerSecret?: string,
+  chatType?: string,
 ): { html: string; markup: TelegramInlineKeyboardMarkup } {
   const items =
     catKey === "all"
@@ -733,7 +795,7 @@ function renderCatalogCategoryView(
       inline_keyboard: [
         ...chunkButtons(catTabs, 3),
         ...chunkButtons(itemButtons, 2),
-        ...buildWebConsoleRow(workerOrigin, triggerSecret),
+        ...buildWebConsoleRow(workerOrigin, triggerSecret, chatType),
         [{ text: "⬅️ 返回控制中心", callback_data: "panel:home" }],
       ],
     },
@@ -744,13 +806,15 @@ function renderCatalogItemDetail(
   itemId: string,
   workerOrigin?: string,
   triggerSecret?: string,
+  chatType?: string,
 ): { html: string; markup: TelegramInlineKeyboardMarkup } {
   const item = RECOMMENDED_ACTIONS.find((a) => a.id === itemId) ?? RECOMMENDED_ACTIONS[0]!;
   const secretsText = item.secretsNeeded.map((s) => `<code>${escapeHtml(s)}</code>`).join(", ");
+  const safeRepoUrl = sanitizeHttpsUrl(item.repoUrl);
 
   const lines = [
     `${item.icon} <b>${escapeHtml(item.name)}</b> · <code>${escapeHtml(item.stars)}</code>`,
-    `📦 上游仓库：<a href="${escapeHtml(item.repoUrl)}">${escapeHtml(item.upstreamRepo)}</a>`,
+    `📦 上游仓库：${safeRepoUrl ? `<a href="${escapeHtml(safeRepoUrl)}">${escapeHtml(item.upstreamRepo)}</a>` : escapeHtml(item.upstreamRepo)}`,
     `⏱ 推荐定时：<code>${escapeHtml(item.suggestedCron)}</code> (Asia/Shanghai)`,
     `🔑 所需 Secret：${secretsText}`,
     "",
@@ -768,9 +832,9 @@ function renderCatalogItemDetail(
     html: lines.join("\n"),
     markup: {
       inline_keyboard: [
-        [{ text: "🔗 1. 打开 GitHub 上游仓库（去 Fork）", url: item.repoUrl }],
+        ...(safeRepoUrl ? [[{ text: "🔗 1. 打开 GitHub 上游仓库（去 Fork）", url: safeRepoUrl }]] : []),
         [{ text: "🔍 2. 扫描我的 GitHub 仓库一键接入", callback_data: "wiz:scan" }],
-        ...buildWebConsoleRow(workerOrigin, triggerSecret),
+        ...buildWebConsoleRow(workerOrigin, triggerSecret, chatType),
         [
           { text: "⬅️ 返回精选列表", callback_data: `rec:cat:${item.category}` },
           { text: "🏠 主面板", callback_data: "panel:home" },
@@ -788,6 +852,7 @@ export async function processTelegramCallback(
 ): Promise<void> {
   const data = cb.data ?? "";
   const chatId = cb.message?.chat ? String(cb.message.chat.id) : "";
+  const chatType = cb.message?.chat.type;
   const messageId = cb.message?.message_id;
   if (!chatId) return;
 
@@ -802,7 +867,7 @@ export async function processTelegramCallback(
       chatId,
       messageId,
       html: home.html,
-      replyMarkup: buildHomeKeyboard(workerOrigin, env.TRIGGER_SECRET),
+      replyMarkup: buildHomeKeyboard(workerOrigin, env.TRIGGER_SECRET, chatType),
     });
     return;
   }
@@ -850,6 +915,15 @@ export async function processTelegramCallback(
   }
 
   if (data === "wiz:set_pat") {
+    if (chatType !== "private") {
+      await answerCallbackToast(
+        env,
+        cb.id,
+        "🔒 为防止密钥泄露，请私聊机器人绑定 GitHub PAT",
+        true,
+      );
+      return;
+    }
     await answerCallbackToast(env, cb.id);
     const session = await loadWizardSession(env);
     session.step = "awaiting_pat";
@@ -897,7 +971,11 @@ export async function processTelegramCallback(
       cb.id,
       page > 1 ? `🔍 正在扫描第 ${page} 页仓库...` : "🔍 正在扫描你 GitHub 账号下的工作流...",
     );
-    const managedKeys = new Set(config.jobs.map((j) => `${j.repo}#${j.workflow}`));
+    const managedKeys = new Set<string>();
+    for (const j of config.jobs) {
+      managedKeys.add(`${j.repo}#${j.workflow}`);
+      managedKeys.add(`${j.repo.toLowerCase()}#${j.workflow}`);
+    }
     const scan = await discoverUserWorkflows({
       pat: env.GITHUB_PAT,
       managedKeys,
@@ -1182,6 +1260,15 @@ export async function processTelegramCallback(
   }
 
   if (data.startsWith("wiz:aiprov:")) {
+    if (chatType !== "private") {
+      await answerCallbackToast(
+        env,
+        cb.id,
+        "🔒 为防止密钥泄露，请私聊机器人绑定 AI API Key",
+        true,
+      );
+      return;
+    }
     const key = data.slice(11);
     const preset = AI_PROVIDER_PRESETS[key] ?? AI_PROVIDER_PRESETS.deepseek!;
     const session = await loadWizardSession(env);
@@ -1235,9 +1322,10 @@ export async function processTelegramCallback(
 
   if (data.startsWith("wiz:settz:")) {
     const nextTz = data.slice(10);
-    const dyn = await loadDynamicSettings(env);
-    dyn.defaultTimezone = nextTz;
-    await saveDynamicSettings(env, dyn);
+    const dyn = await loadDynamicSettingsRaw(env);
+    const nextDyn = await applyPendingLegacyMigration(env, dyn);
+    nextDyn.defaultTimezone = nextTz;
+    await saveDynamicSettings(env, nextDyn);
 
     const updatedCfg = normalizeAndValidateConfig(
       { ...config, timezone: nextTz },
@@ -1347,7 +1435,7 @@ export async function processTelegramCallback(
       chatId,
       messageId,
       html: `✅ <b>AI 配置已生效（共更新 ${applied.appliedCount} 项）</b>\n\n${home.html}`,
-      replyMarkup: buildHomeKeyboard(workerOrigin, env.TRIGGER_SECRET),
+      replyMarkup: buildHomeKeyboard(workerOrigin, env.TRIGGER_SECRET, chatType),
     });
     return;
   }
@@ -1363,7 +1451,7 @@ export async function processTelegramCallback(
       chatId,
       messageId,
       html: home.html,
-      replyMarkup: buildHomeKeyboard(workerOrigin, env.TRIGGER_SECRET),
+      replyMarkup: buildHomeKeyboard(workerOrigin, env.TRIGGER_SECRET, chatType),
     });
     return;
   }
@@ -1384,7 +1472,7 @@ export async function processTelegramCallback(
       chatId,
       messageId,
       html: home.html,
-      replyMarkup: buildHomeKeyboard(workerOrigin, env.TRIGGER_SECRET),
+      replyMarkup: buildHomeKeyboard(workerOrigin, env.TRIGGER_SECRET, chatType),
     });
     return;
   }
@@ -1625,7 +1713,7 @@ export async function processTelegramCallback(
   if (data.startsWith("rec:cat:")) {
     await answerCallbackToast(env, cb.id);
     const catKey = data.slice(8);
-    const view = renderCatalogCategoryView(catKey, workerOrigin, env.TRIGGER_SECRET);
+    const view = renderCatalogCategoryView(catKey, workerOrigin, env.TRIGGER_SECRET, chatType);
     await editOrSendTelegramPanel({
       env,
       chatId,
@@ -1639,7 +1727,7 @@ export async function processTelegramCallback(
   if (data.startsWith("rec:item:")) {
     await answerCallbackToast(env, cb.id);
     const itemId = data.slice(9);
-    const detail = renderCatalogItemDetail(itemId, workerOrigin, env.TRIGGER_SECRET);
+    const detail = renderCatalogItemDetail(itemId, workerOrigin, env.TRIGGER_SECRET, chatType);
     await editOrSendTelegramPanel({
       env,
       chatId,
@@ -1657,30 +1745,52 @@ async function handleConversationalInput(params: {
   text: string;
   messageId: number;
   chatId: string;
+  chatType?: string;
   env: AppEnv;
   workerOrigin?: string;
 }): Promise<void> {
-  const { text, messageId, chatId, env } = params;
+  const { text, messageId, chatId, chatType, env } = params;
   const session = await loadWizardSession(env);
 
-  // 1. Wizard Step: Binding GitHub PAT (auto-deletes secret message!)
+  // 1. Wizard Step: Binding GitHub PAT (strictly private chat only; auto-deletes secret message!)
   if (session.step === "awaiting_pat") {
-    await deleteTelegramMessage(env, chatId, messageId);
+    const deleted = await deleteTelegramMessage(env, chatId, messageId);
+    if (chatType !== "private") {
+      await sendTelegramHtml(
+        env,
+        [
+          "🔒 <b>安全限制：禁止在群组或频道中绑定 GitHub PAT！</b>",
+          deleted
+            ? "已尝试撤回你的原消息，但出于安全考虑仍建议立即吊销刚才暴露的 Token，并在与机器人的<b>私聊窗口</b>中重新绑定。"
+            : "⚠️ 机器人未能自动删除该消息，请<b>立即手动删除刚才那条消息</b>并吊销该 Token，随后在私聊窗口中重新绑定。",
+        ].join("\n"),
+        chatId,
+      );
+      return;
+    }
+
     const candidatePat = text.trim();
     const check = await verifyGitHubPat(candidatePat);
     if (!check.ok) {
       await sendTelegramHtml(
         env,
-        `❌ <b>GitHub PAT 验证失败</b>（${escapeHtml(check.error || "无效 Token")}）。\n你的原消息已被安全销毁，请核对权限（需勾选 Actions: Read and write）后重新发送：`,
+        deleted
+          ? `❌ <b>GitHub PAT 验证失败</b>（${escapeHtml(check.error || "无效 Token")}）。\n你的原消息已被安全销毁，请核对权限（需勾选 Actions: Read and write）后重新发送：`
+          : `❌ <b>GitHub PAT 验证失败</b>（${escapeHtml(check.error || "无效 Token")}）。\n⚠️ 自动删除原消息失败，请手动删除刚才发送的消息，核对权限后重新发送：`,
         chatId,
         { inline_keyboard: [[{ text: "❌ 退出绑定", callback_data: "wiz:cancel" }]] },
       );
       return;
     }
 
-    const dyn = await loadDynamicSettings(env);
+    const dyn = await loadDynamicSettingsRaw(env);
+    const nextDyn = await applyPendingLegacyMigration(
+      env,
+      dyn,
+      new Set(["encryptedGithubPat"]),
+    );
     try {
-      dyn.encryptedGithubPat = await encryptSecretValue(env, candidatePat);
+      nextDyn.encryptedGithubPat = await encryptSecretValue(env, candidatePat);
     } catch (err) {
       await sendTelegramHtml(
         env,
@@ -1689,15 +1799,20 @@ async function handleConversationalInput(params: {
       );
       return;
     }
-    dyn.githubLogin = check.login;
-    await saveDynamicSettings(env, dyn);
+    nextDyn.githubLogin = check.login;
+    nextDyn.initialized = true;
+    nextDyn.setupToken = undefined;
+    await saveDynamicSettings(env, nextDyn);
+    await deleteBootstrapSetupTokenBestEffort(env);
 
     session.step = undefined;
     await saveWizardSession(env, session);
 
     await sendTelegramHtml(
       env,
-      `✅ <b>GitHub PAT 验证并加密保存成功！</b>\n已连接账号：<code>@${escapeHtml(check.login || "github")}</code>（刚才包含密钥的聊天消息已自动销毁）。\n\n下一步可以直接自动扫描你账号下的仓库一键勾选纳管：`,
+      deleted
+        ? `✅ <b>GitHub PAT 验证并加密保存成功！</b>\n已连接账号：<code>@${escapeHtml(check.login || "github")}</code>（刚才包含密钥的聊天消息已自动销毁）。\n\n下一步可以直接自动扫描你账号下的仓库一键勾选纳管：`
+        : `✅ <b>GitHub PAT 验证并加密保存成功！</b>\n已连接账号：<code>@${escapeHtml(check.login || "github")}</code>。\n⚠️ 自动删除原消息失败，请手动删除刚才发送的明文 PAT 消息。\n\n下一步可以直接自动扫描你账号下的仓库一键勾选纳管：`,
       chatId,
       {
         inline_keyboard: [
@@ -1711,14 +1826,33 @@ async function handleConversationalInput(params: {
     return;
   }
 
-  // 2. Wizard Step: Binding AI API Key (auto-deletes secret message!)
+  // 2. Wizard Step: Binding AI API Key (strictly private chat only; auto-deletes secret message!)
   if (session.step === "awaiting_ai_key") {
-    await deleteTelegramMessage(env, chatId, messageId);
+    const deleted = await deleteTelegramMessage(env, chatId, messageId);
+    if (chatType !== "private") {
+      await sendTelegramHtml(
+        env,
+        [
+          "🔒 <b>安全限制：禁止在群组或频道中绑定 AI API Key！</b>",
+          deleted
+            ? "已尝试撤回你的原消息，但出于安全考虑仍建议立即吊销刚才暴露的密钥，并在与机器人的<b>私聊窗口</b>中重新绑定。"
+            : "⚠️ 机器人未能自动删除该消息，请<b>立即手动删除刚才那条消息</b>并吊销该密钥，随后在私聊窗口中重新绑定。",
+        ].join("\n"),
+        chatId,
+      );
+      return;
+    }
+
     const apiKey = text.trim();
     const preset = session.aiProviderPreset ?? AI_PROVIDER_PRESETS.deepseek!;
-    const dyn = await loadDynamicSettings(env);
+    const dyn = await loadDynamicSettingsRaw(env);
+    const nextDyn = await applyPendingLegacyMigration(
+      env,
+      dyn,
+      new Set(["encryptedAiApiKey"]),
+    );
     try {
-      dyn.encryptedAiApiKey = await encryptSecretValue(env, apiKey);
+      nextDyn.encryptedAiApiKey = await encryptSecretValue(env, apiKey);
     } catch (err) {
       await sendTelegramHtml(
         env,
@@ -1727,28 +1861,43 @@ async function handleConversationalInput(params: {
       );
       return;
     }
-    dyn.aiBaseUrl = preset.baseUrl;
-    dyn.aiModel = preset.model;
-    await saveDynamicSettings(env, dyn);
+    nextDyn.aiBaseUrl = preset.baseUrl;
+    nextDyn.aiModel = preset.model;
+    await saveDynamicSettings(env, nextDyn);
 
     session.step = undefined;
     await saveWizardSession(env, session);
 
     await sendTelegramHtml(
       env,
-      `✅ <b>已绑定 ${escapeHtml(preset.name)} (${escapeHtml(preset.model)})！</b>\n密钥已 AES-256-GCM 加密存储且原消息已自动销毁。现在你可以直接发任意自然语言让我帮你编排定时任务了！`,
+      deleted
+        ? `✅ <b>已绑定 ${escapeHtml(preset.name)} (${escapeHtml(preset.model)})！</b>\n密钥已 AES-256-GCM 加密存储且原消息已自动销毁。现在你可以直接发任意自然语言让我帮你编排定时任务了！`
+        : `✅ <b>已绑定 ${escapeHtml(preset.name)} (${escapeHtml(preset.model)})！</b>\n密钥已 AES-256-GCM 加密存储，但自动删除原消息失败，请手动删除刚才发送的明文 API Key 消息。`,
       chatId,
       { inline_keyboard: [[{ text: "🎛️ 打开控制中心", callback_data: "panel:home" }]] },
     );
     return;
   }
 
-  // 3. Wizard Step: Setting PAT Expiry Date
+  // 3. Guard against secrets pasted outside private PAT/AI binding steps (never forward to an external LLM!)
+  if (isSensitiveSecretInput(text)) {
+    const deleted = await deleteTelegramMessage(env, chatId, messageId);
+    await sendTelegramHtml(
+      env,
+      buildSecretInterceptedHtml(deleted),
+      chatId,
+      { inline_keyboard: [[{ text: "🧭 打开 /setup 配置向导", callback_data: "wiz:home" }]] },
+    );
+    return;
+  }
+
+  // 4. Wizard Step: Setting PAT Expiry Date
   if (session.step === "awaiting_expiry") {
     const val = text.trim();
-    const dyn = await loadDynamicSettings(env);
+    const dyn = await loadDynamicSettingsRaw(env);
+    const nextDyn = await applyPendingLegacyMigration(env, dyn);
     if (val.toLowerCase() === "clear") {
-      dyn.patExpiresAt = "";
+      nextDyn.patExpiresAt = "";
     } else if (!/^\d{4}-\d{2}-\d{2}$/.test(val) || !Number.isFinite(Date.parse(val))) {
       await sendTelegramHtml(
         env,
@@ -1757,15 +1906,15 @@ async function handleConversationalInput(params: {
       );
       return;
     } else {
-      dyn.patExpiresAt = val;
+      nextDyn.patExpiresAt = val;
     }
-    await saveDynamicSettings(env, dyn);
+    await saveDynamicSettings(env, nextDyn);
     session.step = undefined;
     await saveWizardSession(env, session);
 
     await sendTelegramHtml(
       env,
-      `✅ PAT 到期预警已更新为：<code>${escapeHtml(dyn.patExpiresAt || "已关闭")}</code>`,
+      `✅ PAT 到期预警已更新为：<code>${escapeHtml(nextDyn.patExpiresAt || "已关闭")}</code>`,
       chatId,
       { inline_keyboard: [[{ text: "🧭 返回配置向导", callback_data: "wiz:home" }]] },
     );
@@ -1815,23 +1964,6 @@ async function handleConversationalInput(params: {
     return;
   }
 
-  // 6. Guard against secrets pasted after a wizard session expired (never forward to an external LLM!)
-  if (isSensitiveSecretInput(text)) {
-    await deleteTelegramMessage(env, chatId, messageId);
-    await sendTelegramHtml(
-      env,
-      [
-        "🛡️ <b>检测到疑似密钥消息，已自动删除并拦截！</b>",
-        "",
-        "当前配置向导会话已过期或未处于绑定步骤，为防止密钥被发送到 AI 模型，已自动销毁原消息。",
-        "如需绑定或更新 GitHub PAT / AI 密钥，请先点下方进入配置向导：",
-      ].join("\n"),
-      chatId,
-      { inline_keyboard: [[{ text: "🧭 打开 /setup 配置向导", callback_data: "wiz:home" }]] },
-    );
-    return;
-  }
-
   // 7. Default Free-Text Message -> AI Natural-Language Configuration Assistant!
   const plan = await planConfigFromNaturalLanguage(text, env);
   session.pendingAiPlan = plan;
@@ -1846,7 +1978,22 @@ export async function processTelegramCommand(
   env: AppEnv,
   workerOrigin?: string,
   nowMs = Date.now(),
+  chatType?: string,
+  messageId?: number,
 ): Promise<void> {
+  // Intercept recognized credentials attached to ANY slash command (`/help ghp_...`, `/ai sk-...`, etc.).
+  if (isSensitiveSecretInput(commandText)) {
+    const deleted =
+      messageId !== undefined ? await deleteTelegramMessage(env, chatId, messageId) : false;
+    await sendTelegramHtml(
+      env,
+      buildSecretInterceptedHtml(deleted),
+      chatId,
+      { inline_keyboard: [[{ text: "🧭 打开 /setup 配置向导", callback_data: "wiz:home" }]] },
+    );
+    return;
+  }
+
   const parts = commandText.trim().split(/\s+/);
   const rawCmd = (parts[0] ?? "").toLowerCase();
   const cmd = rawCmd.split("@")[0] ?? "";
@@ -1873,7 +2020,7 @@ export async function processTelegramCommand(
       env,
       home.html,
       chatId,
-      buildHomeKeyboard(workerOrigin, env.TRIGGER_SECRET),
+      buildHomeKeyboard(workerOrigin, env.TRIGGER_SECRET, chatType),
     );
     return;
   }
@@ -1885,6 +2032,17 @@ export async function processTelegramCommand(
         env,
         `🤖 <b>AI 一句话配置</b>\n直接发自然语言给我（无需加 /ai 也可以！），例如：\n• <code>把小米商城改到每天早上 9 点 15</code>\n• <code>暂停海底捞</code>`,
         chatId,
+      );
+      return;
+    }
+    if (isSensitiveSecretInput(prompt)) {
+      const deleted =
+        messageId !== undefined ? await deleteTelegramMessage(env, chatId, messageId) : false;
+      await sendTelegramHtml(
+        env,
+        buildSecretInterceptedHtml(deleted),
+        chatId,
+        { inline_keyboard: [[{ text: "🧭 打开 /setup 配置向导", callback_data: "wiz:home" }]] },
       );
       return;
     }
@@ -1930,7 +2088,7 @@ export async function processTelegramCommand(
       env,
       helpHtml,
       chatId,
-      buildHomeKeyboard(workerOrigin, env.TRIGGER_SECRET),
+      buildHomeKeyboard(workerOrigin, env.TRIGGER_SECRET, chatType),
     );
     return;
   }
@@ -1949,7 +2107,7 @@ export async function processTelegramCommand(
   }
 
   if (cmd === "/explore") {
-    const view = renderCatalogCategoryView("all", workerOrigin, env.TRIGGER_SECRET);
+    const view = renderCatalogCategoryView("all", workerOrigin, env.TRIGGER_SECRET, chatType);
     await sendTelegramHtml(env, view.html, chatId, view.markup);
     return;
   }
@@ -2163,23 +2321,71 @@ export async function processTelegramCommand(
   );
 }
 
+function containsTelegramClaimCode(text: string, code: string): boolean {
+  if (text.split(/[^A-Za-z0-9_-]+/).includes(code)) {
+    return true;
+  }
+
+  const links = text.match(/\b(?:https:\/\/t\.me\/|tg:\/\/resolve\?)[^\s<>"'()\[\]{}]+/gi) ?? [];
+  return links.some((link) => {
+    try {
+      const url = new URL(link.replace(/[.,!?;:，。！？；：]+$/, ""));
+      return url.searchParams.getAll("start").includes(code);
+    } catch {
+      return false;
+    }
+  });
+}
+
+async function telegramClaimRevocationKey(code: string): Promise<string> {
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(code));
+  const hex = Array.from(new Uint8Array(digest), (byte) =>
+    byte.toString(16).padStart(2, "0"),
+  ).join("");
+  return `claim:revoked:${hex}`;
+}
+
 export async function handleTelegramWebhook(
   request: Request,
   rawEnv: AppEnv,
   ctx: ExecutionContext,
 ): Promise<Response> {
-  const effectiveEnv = await resolveEffectiveEnv(rawEnv);
   const headerSecret = request.headers.get("X-Telegram-Bot-Api-Secret-Token");
-  const authorized = await verifySecretToken(headerSecret, effectiveEnv.TG_WEBHOOK_SECRET);
-  if (!authorized) {
-    return Response.json({ error: "Unauthorized" }, { status: 401 });
+  const staticWebhookSecret = rawEnv.TG_WEBHOOK_SECRET?.trim();
+  if (staticWebhookSecret) {
+    // Fast-reject mismatched webhook secret header BEFORE reading KV (0 KV reads on unauthorized requests).
+    if (!(await verifySecretToken(headerSecret, staticWebhookSecret))) {
+      return Response.json({ error: "Unauthorized" }, { status: 401 });
+    }
+  }
+
+  const effectiveEnv = await resolveEffectiveEnv(rawEnv, { allowMigration: false });
+  if (!staticWebhookSecret) {
+    const authorized = await verifySecretToken(headerSecret, effectiveEnv.TG_WEBHOOK_SECRET);
+    if (!authorized) {
+      return Response.json({ error: "Unauthorized" }, { status: 401 });
+    }
+  }
+
+  const bodyRes = await readJsonBody(request, { maxBytes: 128 * 1024 });
+  if (!bodyRes.ok) {
+    return bodyRes.response;
   }
 
   const workerOrigin = new URL(request.url).origin;
-  const update = (await request.json()) as TelegramUpdate;
+  const update = bodyRes.data as unknown as TelegramUpdate;
 
   if (update.callback_query) {
     const cb = update.callback_query;
+    if (
+      typeof cb !== "object" ||
+      cb === null ||
+      Array.isArray(cb) ||
+      typeof cb.id !== "string" ||
+      (cb.data !== undefined && typeof cb.data !== "string")
+    ) {
+      return Response.json({ error: "Invalid callback_query payload" }, { status: 400 });
+    }
     const cbChatId = cb.message?.chat ? String(cb.message.chat.id) : "";
     if (!effectiveEnv.TG_CHAT_ID || cbChatId !== String(effectiveEnv.TG_CHAT_ID).trim()) {
       return Response.json({ ok: true });
@@ -2199,30 +2405,129 @@ export async function handleTelegramWebhook(
   }
 
   const message = update.message;
-  if (!message?.text || !message.chat) {
+  if (
+    !message ||
+    typeof message !== "object" ||
+    Array.isArray(message) ||
+    !message.chat ||
+    typeof message.chat !== "object"
+  ) {
     return Response.json({ ok: true });
   }
 
   const incomingChatId = String(message.chat.id);
-  const trimmedText = message.text.trim();
+  const chatType = message.chat.type;
+  const trimmedText = typeof message.text === "string" ? message.text.trim() : undefined;
 
-  // Zero-CLI Auto-Claim: `/start claim_<hex>` binds admin (supports both first-run & later Web-triggered Bot binding)
-  if (!rawEnv.TG_CHAT_ID && trimmedText.toLowerCase().startsWith("/start ")) {
-    const claimArg = trimmedText.slice(7).trim();
-    const dyn = await loadDynamicSettings(rawEnv);
-    const notExpired =
-      !dyn.pendingClaimExpiresAtMs || Date.now() <= dyn.pendingClaimExpiresAtMs;
+  const isPrivateChat = chatType === "private";
+  const claimArg = isPrivateChat && trimmedText
+    ? /^\/start(?:@[A-Za-z0-9_]+)?\s+(.+)$/i.exec(trimmedText)?.[1]?.trim()
+    : undefined;
+  const nonPrivateClaimInputs: string[] = [];
+  if (!isPrivateChat) {
+    if (trimmedText) nonPrivateClaimInputs.push(trimmedText);
+    if (typeof message.caption === "string" && message.caption.trim()) {
+      nonPrivateClaimInputs.push(message.caption);
+    }
+    for (const entities of [message.entities, message.caption_entities]) {
+      if (!Array.isArray(entities)) continue;
+      for (const entity of entities) {
+        if (entity?.type === "text_link" && typeof entity.url === "string" && entity.url) {
+          nonPrivateClaimInputs.push(entity.url);
+        }
+      }
+    }
+  }
+
+  if (!rawEnv.TG_CHAT_ID?.trim() && (claimArg || nonPrivateClaimInputs.length > 0)) {
+    const dyn = await loadDynamicSettingsRaw(rawEnv);
+    const pendingClaimCode = dyn.pendingClaimCode;
+    const nowMs = Date.now();
+    const notExpired = !dyn.pendingClaimExpiresAtMs || nowMs <= dyn.pendingClaimExpiresAtMs;
     if (
-      dyn.pendingClaimCode &&
+      pendingClaimCode &&
       notExpired &&
-      (await verifySecretToken(claimArg, dyn.pendingClaimCode))
+      (isPrivateChat
+        ? !dyn.ownerChatId?.trim() && (await verifySecretToken(claimArg, pendingClaimCode))
+        : nonPrivateClaimInputs.some((input) => containsTelegramClaimCode(input, pendingClaimCode)))
     ) {
-      dyn.ownerChatId = incomingChatId;
-      dyn.initialized = true;
-      dyn.pendingClaimCode = undefined;
-      dyn.pendingClaimExpiresAtMs = undefined;
-      dyn.setupToken = undefined;
-      await saveDynamicSettings(rawEnv, dyn);
+      if (!isPrivateChat) {
+        const deletion = deleteTelegramMessage(effectiveEnv, incomingChatId, message.message_id)
+          .catch(() => false);
+        ctx.waitUntil(deletion);
+
+        let revocationKey: string | undefined;
+        let revoked = false;
+        try {
+          revocationKey = await telegramClaimRevocationKey(pendingClaimCode);
+          const secondsUntilExpiry = Math.ceil(
+            ((dyn.pendingClaimExpiresAtMs || nowMs) - nowMs) / 1000,
+          );
+          await rawEnv.STATE_KV.put(revocationKey, "1", {
+            expirationTtl: Math.max(86_400, secondsUntilExpiry + 60),
+          });
+          revoked = true;
+        } catch {
+          console.warn(JSON.stringify({ event: "telegram_claim_revocation_write_failed" }));
+          if (revocationKey !== undefined) {
+            try {
+              const existing = await rawEnv.STATE_KV.get(revocationKey);
+              revoked = existing !== null && existing !== undefined;
+            } catch {
+              console.warn(JSON.stringify({ event: "telegram_claim_revocation_read_failed" }));
+            }
+          }
+        }
+
+        if (revoked) {
+          try {
+            const current = await loadDynamicSettingsRaw(rawEnv);
+            if (current.pendingClaimCode === pendingClaimCode) {
+              const invalidatedDyn = await applyPendingLegacyMigration(rawEnv, current);
+              invalidatedDyn.pendingClaimCode = undefined;
+              invalidatedDyn.pendingClaimExpiresAtMs = undefined;
+              await saveDynamicSettings(rawEnv, invalidatedDyn);
+            }
+          } catch {
+            console.warn(JSON.stringify({ event: "telegram_claim_settings_clear_failed" }));
+          }
+        }
+
+        ctx.waitUntil(
+          deletion.then((deleted) => {
+            const deleteNote = deleted
+              ? "已自动撤回包含认主码的原消息。"
+              : "⚠️ 机器人未能自动删除该消息，请<b>立即手动删除刚才那条消息</b>。";
+            return sendTelegramHtml(
+              effectiveEnv,
+              [
+                "⚠️ <b>请在与机器人的私聊中完成管理员认主。</b>",
+                revoked
+                  ? "🔒 已记录对此认主码的撤销。"
+                  : "⚠️ 暂未能保存认主码的撤销状态。",
+                deleteNote,
+                "请返回网页控制台（或使用初始化令牌重新绑定 Bot）生成新的认主链接，再私聊机器人点击 Start。",
+              ].join("\n"),
+              incomingChatId,
+            );
+          }).catch(() => {}),
+        );
+        return Response.json({ ok: revoked }, { status: revoked ? 200 : 503 });
+      }
+
+      const nextDyn = await applyPendingLegacyMigration(rawEnv, dyn);
+      const revocationKey = await telegramClaimRevocationKey(pendingClaimCode);
+      const revoked = await rawEnv.STATE_KV.get(revocationKey);
+      if (revoked !== null && revoked !== undefined) {
+        return Response.json({ ok: true });
+      }
+      nextDyn.ownerChatId = incomingChatId;
+      nextDyn.initialized = true;
+      nextDyn.pendingClaimCode = undefined;
+      nextDyn.pendingClaimExpiresAtMs = undefined;
+      nextDyn.setupToken = undefined;
+      await saveDynamicSettings(rawEnv, nextDyn);
+      await deleteBootstrapSetupTokenBestEffort(rawEnv);
 
       const claimedEnv: AppEnv = { ...effectiveEnv, TG_CHAT_ID: incomingChatId };
       ctx.waitUntil(
@@ -2233,7 +2538,7 @@ export async function handleTelegramWebhook(
               claimedEnv,
               `🎉 <b>认主成功！已绑定 Chat ID <code>${escapeHtml(incomingChatId)}</code> 为唯一管理员。</b>\n\n${home.html}`,
               incomingChatId,
-              buildHomeKeyboard(workerOrigin, claimedEnv.TRIGGER_SECRET),
+              buildHomeKeyboard(workerOrigin, claimedEnv.TRIGGER_SECRET, "private"),
             );
           } else {
             await sendTelegramHtml(
@@ -2263,6 +2568,8 @@ export async function handleTelegramWebhook(
     }
   }
 
+  if (trimmedText === undefined) return Response.json({ ok: true });
+
   if (!effectiveEnv.TG_CHAT_ID || incomingChatId !== String(effectiveEnv.TG_CHAT_ID).trim()) {
     console.warn(
       JSON.stringify({
@@ -2274,15 +2581,38 @@ export async function handleTelegramWebhook(
   }
 
   ctx.waitUntil(
-    (trimmedText.startsWith("/")
-      ? processTelegramCommand(trimmedText, incomingChatId, effectiveEnv, workerOrigin)
-      : handleConversationalInput({
-          text: trimmedText,
-          messageId: message.message_id,
-          chatId: incomingChatId,
-          env: effectiveEnv,
-          workerOrigin,
-        })
+    (trimmedText.startsWith("/") && isSensitiveSecretInput(trimmedText)
+      ? (async () => {
+          const deleted = await deleteTelegramMessage(
+            effectiveEnv,
+            incomingChatId,
+            message.message_id,
+          );
+          await sendTelegramHtml(
+            effectiveEnv,
+            buildSecretInterceptedHtml(deleted),
+            incomingChatId,
+            { inline_keyboard: [[{ text: "🧭 打开 /setup 配置向导", callback_data: "wiz:home" }]] },
+          );
+        })()
+      : trimmedText.startsWith("/")
+        ? processTelegramCommand(
+            trimmedText,
+            incomingChatId,
+            effectiveEnv,
+            workerOrigin,
+            Date.now(),
+            chatType,
+            message.message_id,
+          )
+        : handleConversationalInput({
+            text: trimmedText,
+            messageId: message.message_id,
+            chatId: incomingChatId,
+            chatType,
+            env: effectiveEnv,
+            workerOrigin,
+          })
     ).catch((err: unknown) => {
       console.error(
         JSON.stringify({

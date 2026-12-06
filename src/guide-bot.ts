@@ -1,6 +1,11 @@
 import { parseNaturalTimeToCron } from "./ai-config";
 import { CATALOG_CATEGORIES, RECOMMENDED_ACTIONS } from "./catalog";
-import { isSensitiveSecretInput, verifySecretToken } from "./crypto";
+import {
+  isSensitiveSecretInput,
+  readJsonBody,
+  sanitizeHttpsUrl,
+  verifySecretToken,
+} from "./crypto";
 import { buildSafePreBlock, escapeHtml, sendTelegramHtml } from "./telegram";
 import type {
   AppEnv,
@@ -11,6 +16,8 @@ import type {
 } from "./types";
 
 const DEFAULT_PUBLIC_REPO = "https://github.com/XLHsy/action-cron-hub";
+const MAX_PROBE_RESPONSE_BYTES = 16 * 1024;
+const MAX_HEALTH_VERSION_LENGTH = 32;
 
 export const GUIDE_BOT_COMMANDS = [
   { command: "start", description: "🚀 打开 3 分钟零命令行部署引导" },
@@ -21,7 +28,8 @@ export const GUIDE_BOT_COMMANDS = [
 ];
 
 function getRepoUrl(env: AppEnv): string {
-  return (env.PUBLIC_REPO_URL?.trim() || DEFAULT_PUBLIC_REPO).replace(/\/+$/, "");
+  const safe = sanitizeHttpsUrl(env.PUBLIC_REPO_URL);
+  return (safe || DEFAULT_PUBLIC_REPO).replace(/\/+$/, "");
 }
 
 function getDeployButtonUrl(env: AppEnv): string {
@@ -39,8 +47,8 @@ function chunkRows(
   return rows;
 }
 
-async function deleteMsgSafe(env: AppEnv, chatId: string, messageId: number): Promise<void> {
-  if (!env.TG_BOT_TOKEN) return;
+async function deleteMsgSafe(env: AppEnv, chatId: string, messageId: number): Promise<boolean> {
+  if (!env.TG_BOT_TOKEN) return false;
   try {
     const resp = await fetch(
       `https://api.telegram.org/bot${env.TG_BOT_TOKEN}/deleteMessage`,
@@ -50,9 +58,18 @@ async function deleteMsgSafe(env: AppEnv, chatId: string, messageId: number): Pr
         body: JSON.stringify({ chat_id: chatId, message_id: messageId }),
       },
     );
-    await resp.body?.cancel();
+    if (!resp.ok) {
+      await resp.body?.cancel().catch(() => {});
+      return false;
+    }
+    try {
+      const data = (await resp.json()) as { ok?: unknown; result?: unknown };
+      return data.ok === true && data.result === true;
+    } catch {
+      return false;
+    }
   } catch {
-    // Ignore if Telegram forbids deletion
+    return false;
   }
 }
 
@@ -106,24 +123,98 @@ async function editOrSend(params: {
   await sendTelegramHtml(params.env, params.html, params.chatId, params.markup);
 }
 
-function isSafePublicProbeUrl(rawUrl: string): URL | null {
+function isSafePublicProbeUrl(rawUrl: string): { origin: string } | null {
   try {
     const parsed = new URL(rawUrl.trim());
     if (parsed.protocol !== "https:") return null;
+    if (parsed.username || parsed.password) return null;
     if (parsed.port && parsed.port !== "443") return null;
+
+    // Reject trailing-dot hostnames outright (e.g. `127.0.0.1.`, `localhost.`, `example.workers.dev.`)
+    // as well as single-label, loopback, private, and numeric IP hostnames.
     const host = parsed.hostname.toLowerCase();
+    if (!host || host.endsWith(".") || !host.includes(".")) return null;
+    if (host.split(".").some((label) => !label)) return null;
     if (
       host === "localhost" ||
+      host.endsWith(".localhost") ||
       host.endsWith(".local") ||
       host.endsWith(".internal") ||
-      /^\d{1,3}(?:\.\d{1,3}){3}$/.test(host) ||
-      host.includes(":")
+      host.endsWith(".home.arpa") ||
+      host.endsWith(".lan") ||
+      host.includes(":") ||
+      /^(?:0x[0-9a-f]+|0[0-7]*|\d+)(?:\.(?:0x[0-9a-f]+|0[0-7]*|\d+)){1,3}$/i.test(host)
     ) {
       return null;
     }
-    return parsed;
+    return { origin: `https://${host}` };
   } catch {
     return null;
+  }
+}
+
+async function cancelBodySafely(resp: Response): Promise<void> {
+  if (resp.body && !resp.bodyUsed) {
+    await resp.body.cancel().catch(() => {});
+  }
+}
+
+async function readBoundedJsonObject(
+  resp: Response,
+  maxBytes: number,
+): Promise<
+  | { ok: true; data: Record<string, unknown> }
+  | { ok: false; reason: "too_large" | "invalid_json" }
+> {
+  const contentLength = resp.headers.get("Content-Length");
+  if (contentLength !== null) {
+    const trimmed = contentLength.trim();
+    if (/^\d+$/.test(trimmed) && Number(trimmed) > maxBytes) {
+      await cancelBodySafely(resp);
+      return { ok: false, reason: "too_large" };
+    }
+  }
+
+  let rawBytes: Uint8Array;
+  if (resp.body) {
+    const reader = resp.body.getReader();
+    const chunks: Uint8Array[] = [];
+    let total = 0;
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (!value) continue;
+        total += value.byteLength;
+        if (total > maxBytes) {
+          await reader.cancel().catch(() => {});
+          return { ok: false, reason: "too_large" };
+        }
+        chunks.push(value);
+      }
+    } catch {
+      return { ok: false, reason: "invalid_json" };
+    } finally {
+      reader.releaseLock();
+    }
+    rawBytes = new Uint8Array(total);
+    let offset = 0;
+    for (const chunk of chunks) {
+      rawBytes.set(chunk, offset);
+      offset += chunk.byteLength;
+    }
+  } else {
+    rawBytes = new Uint8Array(0);
+  }
+
+  try {
+    const parsed = JSON.parse(new TextDecoder("utf-8").decode(rawBytes)) as unknown;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return { ok: false, reason: "invalid_json" };
+    }
+    return { ok: true, data: parsed as Record<string, unknown> };
+  } catch {
+    return { ok: false, reason: "invalid_json" };
   }
 }
 
@@ -279,9 +370,10 @@ function renderGuideCatalogItem(
 ): { html: string; markup: TelegramInlineKeyboardMarkup } {
   const item =
     RECOMMENDED_ACTIONS.find((a) => a.id === itemId) ?? RECOMMENDED_ACTIONS[0]!;
+  const safeRepoUrl = sanitizeHttpsUrl(item.repoUrl);
   const lines = [
     `${item.icon} <b>${escapeHtml(item.name)}</b> · <code>${escapeHtml(item.stars)}</code>`,
-    `📦 上游仓库：<a href="${escapeHtml(item.repoUrl)}">${escapeHtml(item.upstreamRepo)}</a>`,
+    `📦 上游仓库：${safeRepoUrl ? `<a href="${escapeHtml(safeRepoUrl)}">${escapeHtml(item.upstreamRepo)}</a>` : escapeHtml(item.upstreamRepo)}`,
     `⏱ 推荐定时：<code>${escapeHtml(item.suggestedCron)}</code> (Asia/Shanghai)`,
     `🔑 所需 Secret：${item.secretsNeeded.map((s) => `<code>${escapeHtml(s)}</code>`).join(", ")}`,
     "",
@@ -295,7 +387,7 @@ function renderGuideCatalogItem(
     html: lines.join("\n"),
     markup: {
       inline_keyboard: [
-        [{ text: "🔗 打开 GitHub 仓库（去 Fork）", url: item.repoUrl }],
+        ...(safeRepoUrl ? [[{ text: "🔗 打开 GitHub 仓库（去 Fork）", url: safeRepoUrl }]] : []),
         [{ text: "⚡ 一键部署我的专属调度管家", url: getDeployButtonUrl(env) }],
         [
           { text: "⬅️ 返回精选库", callback_data: `guide:cat:${item.category}` },
@@ -319,55 +411,104 @@ async function probeDeployedWorker(rawUrl: string): Promise<{
   }
 
   const origin = parsed.origin;
+  let healthResp: Response | undefined;
+  let bootResp: Response | undefined;
   try {
-    const [healthResp, bootResp] = await Promise.all([
+    [healthResp, bootResp] = await Promise.all([
       fetch(`${origin}/health`, { redirect: "manual", signal: AbortSignal.timeout(5000) }),
       fetch(`${origin}/api/bootstrap/status`, { redirect: "manual", signal: AbortSignal.timeout(5000) }),
     ]);
 
     if (!healthResp.ok) {
-      await healthResp.body?.cancel();
-      await bootResp.body?.cancel();
+      await cancelBodySafely(healthResp);
+      await cancelBodySafely(bootResp);
       return {
         html: `❌ <b>未检测到 action-cron-hub 服务</b>\n访问 <code>${escapeHtml(origin)}/health</code> 返回 HTTP ${healthResp.status}，请确认 Cloudflare 部署是否完成。`,
         markup: { inline_keyboard: [[{ text: "🚀 查看部署教程", callback_data: "guide:step:2" }]] },
       };
     }
 
-    const health = (await healthResp.json()) as {
-      ok?: boolean;
-      service?: string;
-      version?: string;
-    };
-    const boot = bootResp.ok
-      ? ((await bootResp.json()) as {
-          initialized?: boolean;
-          hasBot?: boolean;
-          hasOwner?: boolean;
-          botUsername?: string;
-        })
-      : null;
+    const healthParsed = await readBoundedJsonObject(healthResp, MAX_PROBE_RESPONSE_BYTES);
+    if (!healthParsed.ok) {
+      await cancelBodySafely(bootResp);
+      return {
+        html:
+          healthParsed.reason === "too_large"
+            ? `⚠️ <code>${escapeHtml(origin)}/health</code> 响应体超出安全大小上限，疑似非 <code>action-cron-hub</code> 实例。`
+            : `⚠️ <code>${escapeHtml(origin)}/health</code> 返回了无效 JSON，疑似非 <code>action-cron-hub</code> 实例。`,
+        markup: { inline_keyboard: [[{ text: "🏠 返回引导首页", callback_data: "guide:home" }]] },
+      };
+    }
 
+    const health = healthParsed.data;
     if (health.service !== "action-cron-hub") {
+      await cancelBodySafely(bootResp);
       return {
         html: `⚠️ <code>${escapeHtml(origin)}</code> 在线，但返回的不是 <code>action-cron-hub</code> 服务。`,
         markup: { inline_keyboard: [[{ text: "🏠 返回引导首页", callback_data: "guide:home" }]] },
       };
     }
 
-    const statusLine = !boot
-      ? "ℹ️ 已上线（旧版本）"
-      : boot.initialized
-        ? `✅ 已完成初始化并绑定管理员${boot.botUsername ? ` (@${escapeHtml(boot.botUsername)})` : ""}`
-        : boot.hasBot
-          ? "⏳ 已绑定 Bot，请打开网页点击专属认主链接在 TG 点 Start！"
-          : "🟡 服务已就绪，尚未激活——请点击下方按钮打开网页粘贴你的 Bot Token 即可一键激活！";
+    if (health.ok !== true) {
+      await cancelBodySafely(bootResp);
+      return {
+        html: `❌ <b>action-cron-hub 健康检查未通过</b>\n访问 <code>${escapeHtml(origin)}/health</code> 返回 <code>ok !== true</code>，请检查 Worker 日志与配置。`,
+        markup: { inline_keyboard: [[{ text: "🚀 查看部署教程", callback_data: "guide:step:2" }]] },
+      };
+    }
+
+    let boot: { initialized: boolean; hasBot: boolean; hasOwner: boolean } | null = null;
+    let bootStatusInvalid = false;
+    if (bootResp.ok) {
+      const bootParsed = await readBoundedJsonObject(bootResp, MAX_PROBE_RESPONSE_BYTES);
+      if (
+        bootParsed.ok &&
+        typeof bootParsed.data.initialized === "boolean" &&
+        typeof bootParsed.data.hasBot === "boolean" &&
+        typeof bootParsed.data.hasOwner === "boolean"
+      ) {
+        boot = {
+          initialized: bootParsed.data.initialized,
+          hasBot: bootParsed.data.hasBot,
+          hasOwner: bootParsed.data.hasOwner,
+        };
+      } else {
+        bootStatusInvalid = true;
+      }
+    } else {
+      await cancelBodySafely(bootResp);
+    }
+
+    const rawVersion = health.version;
+    const trimmedVersion = typeof rawVersion === "string" ? rawVersion.trim() : "";
+    const safeVersion =
+      trimmedVersion.length > 0 &&
+      trimmedVersion.length <= MAX_HEALTH_VERSION_LENGTH &&
+      /^[A-Za-z0-9._+-]+$/.test(trimmedVersion)
+        ? trimmedVersion
+        : "1.x";
+
+    const statusLine = bootStatusInvalid
+      ? "⚠️ 引导状态接口返回了非预期格式，未能确认初始化状态"
+      : !boot
+        ? "ℹ️ 已上线（旧版本或未返回引导状态）"
+        : boot.initialized && boot.hasOwner
+          ? "✅ 已完成初始化并绑定 Telegram 管理员"
+          : boot.initialized && boot.hasBot && !boot.hasOwner
+            ? "✅ 已完成初始化（PAT 已就绪，Telegram Bot 待认主：请在网页点击认主链接回 TG 点 Start）"
+            : boot.initialized && !boot.hasBot
+              ? "✅ 已完成初始化（纯网页 PAT 模式，尚未绑定 Telegram Bot，可随时在控制台补绑）"
+              : !boot.initialized && boot.hasBot && !boot.hasOwner
+                ? "⏳ 已绑定 Bot，等待管理员认主——请打开网页点击专属认主链接在 TG 点 Start！"
+                : !boot.initialized && boot.hasOwner
+                  ? "✅ 已绑定管理员（待完成 PAT 配置）"
+                  : "🟡 服务已就绪，尚未激活——请点击下方按钮打开网页完成初始化！";
 
     return {
       html: [
         "🩺 <b>Worker 部署体检通过！</b>",
         `• 🌐 实例地址：<code>${escapeHtml(origin)}</code>`,
-        `• 📦 服务版本：<code>v${escapeHtml(health.version || "1.x")}</code>`,
+        `• 📦 服务版本：<code>v${escapeHtml(safeVersion)}</code>`,
         `• 🚦 当前状态：${statusLine}`,
       ].join("\n"),
       markup: {
@@ -378,6 +519,8 @@ async function probeDeployedWorker(rawUrl: string): Promise<{
       },
     };
   } catch (err) {
+    if (healthResp) await cancelBodySafely(healthResp);
+    if (bootResp) await cancelBodySafely(bootResp);
     return {
       html: `❌ <b>连接超时或无法访问</b> <code>${escapeHtml(origin)}</code>\n原因：<code>${escapeHtml(err instanceof Error ? err.message : String(err))}</code>`,
       markup: { inline_keyboard: [[{ text: "🚀 查看部署教程", callback_data: "guide:step:2" }]] },
@@ -462,11 +605,14 @@ export async function processGuideMessage(params: {
 
   // Safety guardrail: immediately destroy accidentally pasted PATs/Bot tokens!
   if (isSensitiveSecretInput(trimmed)) {
-    await deleteMsgSafe(env, chatId, messageId);
+    const deleted = await deleteMsgSafe(env, chatId, messageId);
+    const headline = deleted
+      ? "🛡️ <b>安全警告：已立即撤回销毁你刚才发送的密钥！</b>"
+      : "🛡️ <b>安全警告：检测到你发送了敏感密钥，但机器人未能自动删除该消息！</b>\n⚠️ 请<b>立即手动删除刚才那条消息</b>，并尽快吊销/重置已暴露的密钥。";
     await sendTelegramHtml(
       env,
       [
-        "🛡️ <b>安全警告：已立即撤回销毁你刚才发送的密钥！</b>",
+        headline,
         "",
         "本机器人是公开的「部署引导助手」，<b>绝不收集任何用户的 Bot Token、GitHub PAT 或 API Key</b>。",
         "请只把密钥填到<b>你自己部署的专属 Worker 页面或专属机器人</b>中！",
@@ -582,10 +728,25 @@ export async function handleGuideBotWebhook(
     return Response.json({ error: "Unauthorized" }, { status: 401 });
   }
 
-  const update = (await request.json()) as TelegramUpdate;
+  const bodyRes = await readJsonBody(request, { maxBytes: 128 * 1024 });
+  if (!bodyRes.ok) {
+    return bodyRes.response;
+  }
+
+  const update = bodyRes.data as unknown as TelegramUpdate;
   if (update.callback_query) {
+    const cb = update.callback_query;
+    if (
+      typeof cb !== "object" ||
+      cb === null ||
+      Array.isArray(cb) ||
+      typeof cb.id !== "string" ||
+      (cb.data !== undefined && typeof cb.data !== "string")
+    ) {
+      return Response.json({ error: "Invalid callback_query payload" }, { status: 400 });
+    }
     ctx.waitUntil(
-      processGuideCallback(update.callback_query, env).catch((err) => {
+      processGuideCallback(cb, env).catch((err) => {
         console.error(
           JSON.stringify({
             event: "guide_bot_callback_error",
@@ -598,7 +759,16 @@ export async function handleGuideBotWebhook(
   }
 
   const msg = update.message;
-  if (!msg?.text || !msg.chat) return Response.json({ ok: true });
+  if (
+    !msg ||
+    typeof msg !== "object" ||
+    Array.isArray(msg) ||
+    typeof msg.text !== "string" ||
+    !msg.chat ||
+    typeof msg.chat !== "object"
+  ) {
+    return Response.json({ ok: true });
+  }
   const chatId = String(msg.chat.id);
   ctx.waitUntil(
     processGuideMessage({

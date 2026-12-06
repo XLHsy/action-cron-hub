@@ -172,6 +172,9 @@ export function renderWebAppHtml(): string {
         <div id="bootEncKeyWarn" class="hidden" style="margin-bottom:12px;padding:10px 12px;border-radius:10px;background:rgba(245,158,11,.12);border:1px solid rgba(245,158,11,.4);font-size:12.5px;color:#fcd34d;">
           ⚠️ 尚未检测到 <code>ENC_KEY</code> Secret：请先到 Cloudflare 控制台 → Workers → <b>Settings → Variables and Secrets</b> 添加类型为 <b>Secret</b> 的 <code>ENC_KEY</code>（任意 32 位随机字符，不会存入 KV），再回来点击激活。
         </div>
+        <div id="bootStaticSecretNotice" class="hidden" style="margin-bottom:12px;padding:10px 12px;border-radius:10px;background:rgba(56,189,248,.12);border:1px solid rgba(56,189,248,.38);font-size:12.5px;color:#bae6fd;">
+          🔑 当前实例已预配置静态 <code>TRIGGER_SECRET</code>：激活时无需设置自定义管理密钥，激活完成后请使用你预配置的 <code>TRIGGER_SECRET</code> 解锁控制台。
+        </div>
         <div id="bootFormArea" style="display:flex;flex-direction:column;gap:12px;">
           <div class="form-row">
             <label>0. 初始化令牌（必填，防止他人抢先初始化你的实例）</label>
@@ -183,22 +186,30 @@ export function renderWebAppHtml(): string {
           <div class="form-row">
             <div style="display:flex;justify-content:space-between;align-items:center;">
               <label>1. GitHub Fine-grained PAT（推荐填写，用于扫描与触发仓库）</label>
-              <a href="https://github.com/settings/personal-access-tokens/new" target="_blank" rel="noopener" style="font-size:12px;">🔗 去 GitHub 创建 (仅勾选 Actions 读写) ↗</a>
+              <a href="https://github.com/settings/personal-access-tokens/new" target="_blank" rel="noopener noreferrer" style="font-size:12px;">🔗 去 GitHub 创建 (仅勾选 Actions 读写) ↗</a>
             </div>
             <input id="bootGhPat" type="password" class="input" placeholder="粘贴 github_pat_... （AES-256-GCM 加密存储）" />
           </div>
           <div class="form-row">
             <div style="display:flex;justify-content:space-between;align-items:center;">
               <label>2. Telegram Bot Token（可选，可跳过进面板后再绑；来自 @BotFather）</label>
-              <a href="https://t.me/BotFather" target="_blank" rel="noopener" style="font-size:12px;">🤖 打开 @BotFather ↗</a>
+              <a href="https://t.me/BotFather" target="_blank" rel="noopener noreferrer" style="font-size:12px;">🤖 打开 @BotFather ↗</a>
             </div>
             <input id="bootBotToken" type="password" class="input" placeholder="例如：123456789:AAH...（不填则先使用纯网页总控台）" />
           </div>
-          <div class="form-row">
-            <label>3. 自定义网页管理密钥（可选，留空自动生成并保存在当前浏览器）</label>
-            <input id="bootAdminKey" type="text" class="input" placeholder="留空自动生成高强度随机密钥..." />
+          <div id="bootAdminKeyRow" class="form-row">
+            <label>3. 自定义网页管理密钥（可选，16-256 位可见 ASCII 字符，不含空格/中文；留空自动生成）</label>
+            <input id="bootAdminKey" type="text" class="input" placeholder="16-256 位可见 ASCII 字符，或留空自动生成高强度随机密钥..." />
           </div>
           <button id="bootSubmitBtn" class="btn primary" style="justify-content:center;padding:10px 14px;" onclick="runZeroCliBootstrap()">⚡ 一键激活并自动扫描我的 GitHub 仓库</button>
+        </div>
+
+        <div id="bootUnlockPanel" class="hidden" style="margin-top:16px;padding:14px;border-radius:12px;background:rgba(56,189,248,.1);border:1px solid rgba(56,189,248,.35);">
+          <div style="font-weight:700;color:#7dd3fc;margin-bottom:6px;">✅ 实例已激活！请使用你预配置的 TRIGGER_SECRET 解锁控制台</div>
+          <p style="font-size:12.5px;color:#cbd5e1;margin-bottom:10px;">
+            出于安全策略，服务端不会回显静态环境变量 <code>TRIGGER_SECRET</code>。点击下方按钮输入你部署时配置的 <code>TRIGGER_SECRET</code> 即可解锁并扫描仓库：
+          </p>
+          <button class="btn primary sm" onclick="openAuthGateFromBootstrap()">🔒 使用预配置的 TRIGGER_SECRET 解锁控制台</button>
         </div>
 
         <div id="bootClaimPanel" class="hidden" style="margin-top:16px;padding:14px;border-radius:12px;background:rgba(34,197,94,.1);border:1px solid rgba(34,197,94,.35);">
@@ -207,7 +218,7 @@ export function renderWebAppHtml(): string {
             打开 <b id="bootBotName"></b> 点击 <b>Start</b> 即可绑定你为唯一管理员（在 TG 发送 <code>/setup</code> 也可随时管理）：
           </p>
           <div style="display:flex;flex-wrap:wrap;gap:8px;">
-            <a id="bootClaimLink" class="btn primary sm" href="#" target="_blank" rel="noopener">✈️ 打开 Telegram 点击 Start 认主</a>
+            <a id="bootClaimLink" class="btn primary sm" href="#" target="_blank" rel="noopener noreferrer">✈️ 打开 Telegram 点击 Start 认主</a>
             <button class="btn sm" onclick="checkClaimedAndEnter()">🔄 我已在 TG 认主，进入总控台</button>
           </div>
         </div>
@@ -416,6 +427,22 @@ export function renderWebAppHtml(): string {
         .replace(/'/g,"&#39;");
     }
 
+    function sanitizeHttpsUrl(rawUrl) {
+      if (typeof rawUrl !== "string") return null;
+      const trimmed = rawUrl.trim();
+      if (!trimmed || /[\\u0000-\\u001F\\u007F]/.test(trimmed)) return null;
+      try {
+        const parsed = new URL(trimmed);
+        if (parsed.protocol !== "https:") return null;
+        if (!parsed.hostname || parsed.username || parsed.password) return null;
+        return parsed.toString();
+      } catch {
+        return null;
+      }
+    }
+
+    let bootstrapHasStaticTriggerSecret = false;
+
     async function apiFetch(path, opts = {}) {
       const headers = Object.assign({ "Authorization": "Bearer " + getKey() }, opts.headers || {});
       const resp = await fetch(path, Object.assign({}, opts, { headers }));
@@ -458,15 +485,27 @@ export function renderWebAppHtml(): string {
         if (bootResp.ok) {
           const st = await bootResp.json();
           if (st.needsBootstrap) {
+            bootstrapHasStaticTriggerSecret = Boolean(st.hasStaticTriggerSecret);
             document.getElementById("bootstrapBox").classList.remove("hidden");
             if (pendingSetupTokenFromHash) {
-              document.getElementById("bootSetupToken").value = pendingSetupTokenFromHash;
+              const tokenEl = document.getElementById("bootSetupToken");
+              if (tokenEl) tokenEl.value = pendingSetupTokenFromHash;
             }
             if (st.setupTokenFrom === "secret") {
-              document.getElementById("bootSetupTokenHint").innerHTML = "填写部署时设置的 <code>SETUP_TOKEN</code> Secret。";
+              const hintEl = document.getElementById("bootSetupTokenHint");
+              if (hintEl) hintEl.innerHTML = "填写部署时设置的 <code>SETUP_TOKEN</code> Secret。";
             }
             if (st.hasEncryptionKey === false) {
-              document.getElementById("bootEncKeyWarn").classList.remove("hidden");
+              document.getElementById("bootEncKeyWarn")?.classList.remove("hidden");
+            }
+            const staticNoticeEl = document.getElementById("bootStaticSecretNotice");
+            const adminKeyRowEl = document.getElementById("bootAdminKeyRow");
+            const adminKeyInputEl = document.getElementById("bootAdminKey");
+            if (staticNoticeEl) staticNoticeEl.classList.toggle("hidden", !bootstrapHasStaticTriggerSecret);
+            if (adminKeyRowEl) adminKeyRowEl.classList.toggle("hidden", bootstrapHasStaticTriggerSecret);
+            if (adminKeyInputEl) {
+              adminKeyInputEl.disabled = bootstrapHasStaticTriggerSecret;
+              if (bootstrapHasStaticTriggerSecret) adminKeyInputEl.value = "";
             }
             document.getElementById("authGate").classList.add("hidden");
             document.getElementById("dashContent").classList.add("hidden");
@@ -585,16 +624,27 @@ export function renderWebAppHtml(): string {
       });
     }
 
+    function openAuthGateFromBootstrap() {
+      document.getElementById("bootstrapBox")?.classList.add("hidden");
+      document.getElementById("dashContent")?.classList.add("hidden");
+      document.getElementById("authGate")?.classList.remove("hidden");
+    }
+
     async function runZeroCliBootstrap() {
       const setupToken = document.getElementById("bootSetupToken").value.trim();
       const githubPat = document.getElementById("bootGhPat").value.trim();
       const botToken = document.getElementById("bootBotToken").value.trim();
-      const adminKey = document.getElementById("bootAdminKey").value.trim();
+      const adminKey = bootstrapHasStaticTriggerSecret
+        ? ""
+        : (document.getElementById("bootAdminKey")?.value || "").trim();
       if (!setupToken) {
         return showToast("请先填写初始化令牌（SETUP_TOKEN）");
       }
       if (!githubPat && !botToken) {
         return showToast("请至少填写 GitHub PAT（推荐）或 Telegram Bot Token 其中一项");
+      }
+      if (!bootstrapHasStaticTriggerSecret && adminKey && !/^[\\x21-\\x7E]{16,256}$/.test(adminKey)) {
+        return showToast("自定义网页管理密钥需为 16-256 位可见 ASCII 字符（不含中文、空格或控制字符）");
       }
       const btn = document.getElementById("bootSubmitBtn");
       btn.disabled = true;
@@ -609,14 +659,29 @@ export function renderWebAppHtml(): string {
         if (!resp.ok || !data.ok) throw new Error(data.error || ("HTTP " + resp.status));
         if (data.triggerSecret) localStorage.setItem(STORAGE_KEY, data.triggerSecret);
 
-        if (data.claimUrl && data.botUsername) {
+        const safeClaimUrl = sanitizeHttpsUrl(data.claimUrl);
+        if (safeClaimUrl && data.botUsername) {
           document.getElementById("bootBotName").textContent = "@" + data.botUsername;
-          document.getElementById("bootClaimLink").href = data.claimUrl;
+          const claimLinkEl = document.getElementById("bootClaimLink");
+          if (claimLinkEl) {
+            claimLinkEl.href = safeClaimUrl;
+            claimLinkEl.classList.remove("hidden");
+          }
           document.getElementById("bootClaimPanel").classList.remove("hidden");
+        } else if (data.usingStaticOwner && data.botUsername) {
+          document.getElementById("bootBotName").textContent = "@" + data.botUsername;
+          document.getElementById("bootClaimLink")?.classList.add("hidden");
+          document.getElementById("bootClaimPanel").classList.remove("hidden");
+          showToast("✅ @" + data.botUsername + " 已激活，当前实例使用预配置的静态 TG_CHAT_ID 管理员");
         }
 
         if (githubPat) {
           document.getElementById("bootFormArea").classList.add("hidden");
+          if (!data.triggerSecret && !getKey()) {
+            document.getElementById("bootUnlockPanel")?.classList.remove("hidden");
+            showToast("✅ 初始化成功！请使用你预配置的 TRIGGER_SECRET 解锁控制台");
+            return;
+          }
           showToast("✅ 初始化成功！正在自动扫描你的 GitHub 仓库...");
           const disc = await apiFetch("/api/discover?page=1&perPage=15");
           lastScannedCandidates = disc.candidates || [];
@@ -667,6 +732,11 @@ export function renderWebAppHtml(): string {
       const resp = await fetch("/api/bootstrap/status").then(r => r.json());
       if (resp.initialized) {
         document.getElementById("bootstrapBox").classList.add("hidden");
+        if (!getKey()) {
+          document.getElementById("authGate").classList.remove("hidden");
+          showToast("🎉 认主成功！请使用预配置的 TRIGGER_SECRET 解锁控制台");
+          return;
+        }
         loadDashboard(false);
         showToast("🎉 欢迎进入任务总控台！");
       } else {
@@ -715,8 +785,9 @@ export function renderWebAppHtml(): string {
           }
         }
 
-        const runLink = latest && latest.htmlUrl
-          ? '<a href="' + esc(latest.htmlUrl) + '" target="_blank" rel="noopener">查看 GitHub Run ↗</a>'
+        const safeRunUrl = latest ? sanitizeHttpsUrl(latest.htmlUrl) : null;
+        const runLink = safeRunUrl
+          ? '<a href="' + esc(safeRunUrl) + '" target="_blank" rel="noopener noreferrer">查看 GitHub Run ↗</a>'
           : '<span>暂无记录</span>';
 
         const summaryBlock = latest && latest.summary
@@ -938,11 +1009,25 @@ export function renderWebAppHtml(): string {
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ botToken }),
         });
-        document.getElementById("bindTgResult").innerHTML =
-          '<div class="tip" style="border-color:rgba(34,197,94,.4);background:rgba(34,197,94,.1);color:#e2e8f0;">' +
-            '✅ 已成功绑定 <b>@' + esc(res.botUsername) + '</b>！请点击下方按钮打开 Telegram 点 <b>Start</b> 完成管理员认主：<br/><br/>' +
-            '<a class="btn primary sm" href="' + esc(res.claimUrl) + '" target="_blank" rel="noopener">✈️ 打开 Telegram 点击 Start 认主</a>' +
-          '</div>';
+        const safeClaimUrl = sanitizeHttpsUrl(res.claimUrl);
+        const warningHtml = res.warning
+          ? '<div style="margin-top:10px;color:#fbbf24;">⚠️ ' + esc(res.warning) + '</div>'
+          : '';
+        document.getElementById("bindTgResult").innerHTML = safeClaimUrl
+          ? '<div class="tip" style="border-color:rgba(34,197,94,.4);background:rgba(34,197,94,.1);color:#e2e8f0;">' +
+              '✅ 已成功绑定 <b>@' + esc(res.botUsername) + '</b>！请点击下方按钮打开 Telegram 点 <b>Start</b> 完成管理员认主：<br/><br/>' +
+              '<a class="btn primary sm" href="' + esc(safeClaimUrl) + '" target="_blank" rel="noopener noreferrer">✈️ 打开 Telegram 点击 Start 认主</a>' +
+              warningHtml +
+            '</div>'
+          : res.usingStaticOwner
+            ? '<div class="tip" style="border-color:rgba(34,197,94,.4);background:rgba(34,197,94,.1);color:#e2e8f0;">' +
+                '✅ 已成功绑定 <b>@' + esc(res.botUsername) + '</b>！当前实例已通过环境变量静态配置 <code>TG_CHAT_ID</code> 管理员，无需认主链接，预配置管理员持续生效。' +
+                warningHtml +
+              '</div>'
+            : '<div class="tip" style="border-color:rgba(34,197,94,.4);background:rgba(34,197,94,.1);color:#e2e8f0;">' +
+                '✅ 已刷新 <b>@' + esc(res.botUsername) + '</b> 的 Webhook 配置，当前管理员绑定保持不变。' +
+                warningHtml +
+              '</div>';
       } catch (e) { showToast("❌ " + e.message); }
     }
 
@@ -1000,7 +1085,7 @@ export function renderWebAppHtml(): string {
 
       document.getElementById("marketGrid").innerHTML = filtered.map(it => {
         const secrets = (it.secretsNeeded || []).map(s => '<span class="secret-tag">' + esc(s) + '</span>').join(" ");
-        const repoTail = it.upstreamRepo.split("/")[1] || "my-checkin";
+        const safeRepoUrl = sanitizeHttpsUrl(it.repoUrl);
         const yamlBtn = it.starterYaml
           ? '<button class="btn sm" onclick="showStarterYaml(\\'' + esc(it.id) + '\\')">📄 复制免推送 YAML</button>'
           : '';
@@ -1012,7 +1097,9 @@ export function renderWebAppHtml(): string {
             '</div>' +
             '<div class="desc">' + esc(it.description) + '</div>' +
             '<div class="meta">' +
-              '<a href="' + esc(it.repoUrl) + '" target="_blank" rel="noopener">📦 ' + esc(it.upstreamRepo) + ' ↗</a>' +
+              (safeRepoUrl
+                ? '<a href="' + esc(safeRepoUrl) + '" target="_blank" rel="noopener noreferrer">📦 ' + esc(it.upstreamRepo) + ' ↗</a>'
+                : '<span>📦 ' + esc(it.upstreamRepo) + '</span>') +
               '<span>⏱ 推荐: <code>' + esc(it.suggestedCron) + '</code></span>' +
             '</div>' +
             '<div style="font-size:12px;color:var(--muted);">🔑 需配 Secret：' + secrets + '</div>' +
@@ -1021,7 +1108,9 @@ export function renderWebAppHtml(): string {
           '<div class="card-actions">' +
             '<button class="btn sm primary" onclick="importTemplate(\\'' + esc(it.id) + '\\')">⚡ 一键填入纳管配置</button>' +
             yamlBtn +
-            '<a class="btn sm" href="' + esc(it.repoUrl) + '" target="_blank" rel="noopener">🍴 去 GitHub Fork</a>' +
+            (safeRepoUrl
+              ? '<a class="btn sm" href="' + esc(safeRepoUrl) + '" target="_blank" rel="noopener noreferrer">🍴 去 GitHub Fork</a>'
+              : '') +
           '</div>' +
         '</div>';
       }).join("");
